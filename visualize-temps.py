@@ -1,6 +1,8 @@
-#!/usr/bin/env python3
-# pyright: basic
-"""
+#!/bin/sh
+# ruff: noqa: EXE003, D300, D205, T201 -- Polyglot shell/Python script.
+# fmt: off
+'''' 2>/dev/null #
+exec uv --quiet --project "$(dirname "$0")" run --frozen --no-sync python3 -P "$0" "$@"
 Visualize fan-daemon temperature logs from journalctl.
 
 Parses logs, stores data in npz, generates plots.
@@ -12,23 +14,118 @@ Usage:
     ./visualize-temps.py --since "2026-01-04 10:30:00"  # scrape since time (absolute)
     ./visualize-temps.py --npz data.npz     # load existing npz, skip collection
     ./visualize-temps.py --no-plot          # scrape and save, skip plot
-"""
+'''
+# fmt: on
 
 from __future__ import annotations
 
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, Protocol, cast
+
 import argparse
+import math
 import re
 import subprocess
 import sys
 import time
-from datetime import datetime
-from pathlib import Path
+
+from numpy.lib.npyio import NpzFile
 
 import numpy as np
 
-RESULTS_DIR = Path(__file__).parent / Path("results")
+
+if TYPE_CHECKING:
+    from matplotlib import (
+        dates as mdates,
+        pyplot as plt,
+        ticker,
+    )
+    from numpy.typing import NDArray
+else:
+    from wrapt import lazy_import
+
+    mdates = lazy_import("matplotlib.dates")
+    plt = lazy_import("matplotlib.pyplot")
+    ticker = lazy_import("matplotlib.ticker")
+
+
+_CWD: Final[Path] = Path(__file__).resolve().parent
+
+RESULTS_DIR = _CWD / Path("results")
 DEFAULT_NPZ = RESULTS_DIR / "temps.npz"
 DEFAULT_PNG = RESULTS_DIR / "temps.png"
+
+
+def main() -> int:
+    """Scrape, save, and plot fan-daemon temperatures.
+
+    Returns:
+        exit_code: 0 on success, 1 when no data was found or loaded.
+
+    """
+    parser = argparse.ArgumentParser(
+        description=__doc__.split("\n", 2)[2] if __doc__ else None,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_arguments(parser)
+    flags = cast(Flags, parser.parse_args())
+
+    # Parse --since if provided (used for both scraping and plot xlim)
+    since_ts: float | None = None
+    if flags.since is not None:
+        try:
+            since_ts = parse_flexible_datetime(flags.since)
+        except ValueError as e:
+            parser.error(str(e))
+
+    if flags.npz:
+        # Load existing npz, skip collection.
+        data = load_npz(flags.npz)
+        if not data:
+            print(f"Failed to load {flags.npz}", file=sys.stderr)
+            return 1
+    else:
+        # Scrape from journalctl.
+        if flags.all:
+            print("Scraping all history")
+            logs = parse_journalctl(since=None)
+        elif since_ts is not None:
+            print(f"Scraping since {_wall_clock(since_ts)}")
+            logs = parse_journalctl(since=since_ts)
+        else:
+            # Default: since fan-daemon last started.
+            start_time = get_service_start_time()
+            if start_time is not None:
+                print(f"Scraping since service start ({_wall_clock(start_time)})")
+                logs = parse_journalctl(since=start_time)
+            else:
+                print("Could not get service start time, scraping all")
+                logs = parse_journalctl(since=None)
+
+        data = align_data(logs)
+
+        if not data:
+            print("No data found", file=sys.stderr)
+            return 1
+
+        save_npz(data, flags.output)
+
+    # Generate plot (since_ts sets xlim if provided)
+    if flags.plot:
+        plot_data(data, flags.png, since=since_ts)
+    return 0
+
+
+class Flags(Protocol):
+    """Parsed command-line flags."""
+
+    since: str | None
+    all: bool
+    npz: Path | None
+    output: Path
+    png: Path
+    plot: bool
 
 
 def parse_flexible_datetime(s: str) -> float:
@@ -37,10 +134,20 @@ def parse_flexible_datetime(s: str) -> float:
     Supports:
     - Absolute: "YYYY-MM-DD HH:MM:SS" (flexible delimiters, 2 or 4 digit year)
     - Relative: "2 hours", "30 minutes", "1 day", "2h", "30m", "1d"
+
+    Args:
+        s: Absolute local time or a relative duration before now.
+
+    Returns:
+        timestamp: Unix timestamp of the parsed time.
+
+    Raises:
+        ValueError: If ``s`` is neither form.
+
     """
     s = s.strip().lower()
 
-    # Try relative time first
+    # Try relative time first.
     relative_match = re.match(
         r"^(\d+)\s*(h|hour|hours|m|min|mins|minute|minutes|d|day|days|s|sec|secs|second|seconds)$",
         s,
@@ -53,29 +160,32 @@ def parse_flexible_datetime(s: str) -> float:
         elif unit in ("m", "min", "mins", "minute", "minutes"):
             delta = value * 60
         elif unit in ("d", "day", "days"):
-            delta = value * 86400
-        else:  # seconds
+            delta = value * 86_400
+        else:  # Seconds.
             delta = value
         return time.time() - delta
 
-    # Fall back to absolute datetime
-    parts = re.split(r"\D+", s)
-    parts = [p for p in parts if p]  # Remove empty strings
+    # Fall back to absolute datetime.
+    parts = [p for p in re.split(r"\D+", s) if p]
     if len(parts) != 6:
         raise ValueError(
-            f"Expected 6 components (YYYY MM DD HH MM SS) or relative time (e.g., '2 hours'), got: {s}"
+            f"Expected 6 components (YYYY MM DD HH MM SS) or relative time (e.g., '2 hours'), got: {s}",
         )
     year, month, day, hour, minute, second = (int(p) for p in parts)
     if year < 100:
         year += 2000
-    dt = datetime(year, month, day, hour, minute, second)
-    return dt.timestamp()
+    return datetime(year, month, day, hour, minute, second).astimezone().timestamp()
 
 
 def get_service_start_time() -> float | None:
-    """Get the timestamp when fan-daemon service last started."""
+    """Get the timestamp when fan-daemon service last started.
+
+    Returns:
+        timestamp: Unix timestamp of the last start, or None if unknown.
+
+    """
     result = subprocess.run(
-        ["systemctl", "show", "fan-daemon", "--property=ActiveEnterTimestamp"],
+        ["/usr/bin/systemctl", "show", "fan-daemon", "--property=ActiveEnterTimestamp"],
         capture_output=True,
         text=True,
         check=False,
@@ -83,34 +193,43 @@ def get_service_start_time() -> float | None:
     if result.returncode != 0:
         return None
     # Output: "ActiveEnterTimestamp=Sat 2026-01-04 08:30:00 PST"
-    line = result.stdout.strip()
-    if "=" not in line:
-        return None
-    timestamp_str = line.split("=", 1)[1].strip()
-    if not timestamp_str:
-        return None
+    timestamp_str = result.stdout.partition("=")[2].strip()
     try:
-        # Parse systemd timestamp format
-        dt = datetime.strptime(timestamp_str, "%a %Y-%m-%d %H:%M:%S %Z")
-        return dt.timestamp()
+        return (
+            datetime.strptime(timestamp_str, "%a %Y-%m-%d %H:%M:%S %Z")
+            .astimezone()
+            .timestamp()
+        )
     except ValueError:
         return None
 
 
-def parse_journalctl(since: float | None = None) -> dict[str, list]:
+def parse_journalctl(since: float | None = None) -> dict[str, list[float]]:
     """Parse journalctl output for fan-daemon logs.
 
     Args:
         since: Unix timestamp to start from, or None for all.
 
     Returns:
-        Dict with 'timestamps' and device/zone keys mapping to lists.
+        data: 'timestamps' and device/zone keys mapping to per-sample values.
+
     """
-    cmd = ["journalctl", "-u", "fan-daemon", "--no-pager", "--output=short-iso"]
+    cmd = [
+        "/usr/bin/journalctl",
+        "-u",
+        "fan-daemon",
+        "--no-pager",
+        "--output=short-iso",
+    ]
     if since is not None and since > 0:
         cmd.extend(["--since", f"@{int(since)}"])
 
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    result = subprocess.run(  # noqa: S603 -- Fixed journalctl argv plus an int; no shell.
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     if result.returncode != 0:
         print(f"journalctl failed: {result.stderr}", file=sys.stderr)
         return {}
@@ -118,54 +237,30 @@ def parse_journalctl(since: float | None = None) -> dict[str, list]:
     return parse_logs(result.stdout)
 
 
-def parse_logs(log_text: str) -> dict[str, list]:
+def parse_logs(log_text: str) -> dict[str, list[float]]:
     """Parse log text into data structure.
 
-    Returns:
-        Dict with 'timestamps' and device/zone keys mapping to lists.
-    """
-    data: dict[str, list] = {"timestamps": []}
-    known_keys: set[str] = set()  # Track all keys seen so far
+    Args:
+        log_text: journalctl ``short-iso`` output.
 
-    current_timestamp: float | None = None
-    current_zones: dict[str, int] = {}
+    Returns:
+        data: 'timestamps' and device/zone keys mapping to per-sample values,
+            NaN where a sample lacks the key.
+
+    """
+    data: dict[str, list[float]] = {"timestamps": []}
+
+    header: tuple[float, dict[str, int]] | None = None
     current_temps: dict[str, int] = {}
 
     # Pattern: "2024-01-04T10:08:06-08:00 host fan-daemon[123]: MSG"
     line_pattern = re.compile(
-        r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2})\s+\S+\s+fan-daemon\[\d+\]:\s*(.*)"
+        r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2})\s+\S+\s+fan-daemon\[\d+\]:\s*(.*)",
     )
     # Header: "INFO: z0=15% z1=40%" or "z0=15% z1=40%"
     zone_pattern = re.compile(r"z(\d+)=(\d+)%")
     # Device: "cpu0    33C  z0:15%" (whitespace stripped by line_pattern)
     device_pattern = re.compile(r"^(\w+?)(\d+)\s+(\d+)C")
-
-    def flush_sample():
-        """Save current sample if we have data."""
-        nonlocal current_timestamp, current_zones, current_temps
-        if current_timestamp is not None and (current_zones or current_temps):
-            data["timestamps"].append(current_timestamp)
-
-            # Collect all values for this sample
-            sample_values: dict[str, float] = {}
-            for zone, speed in current_zones.items():
-                key = f"z{zone}"
-                sample_values[key] = speed
-                known_keys.add(key)
-            for device, temp in current_temps.items():
-                sample_values[device] = temp
-                known_keys.add(device)
-
-            # Append value or NaN for all known keys
-            for key in known_keys:
-                if key not in data:
-                    # New key - backfill with NaN for previous samples
-                    data[key] = [float("nan")] * (len(data["timestamps"]) - 1)
-                data[key].append(sample_values.get(key, float("nan")))
-
-        current_timestamp = None
-        current_zones = {}
-        current_temps = {}
 
     for line in log_text.splitlines():
         match = line_pattern.match(line)
@@ -174,65 +269,79 @@ def parse_logs(log_text: str) -> dict[str, list]:
 
         timestamp_str, msg = match.groups()
 
-        # Parse ISO timestamp to epoch
+        # Parse ISO timestamp to epoch.
         try:
-            dt = datetime.fromisoformat(timestamp_str)
-            timestamp = dt.timestamp()
+            timestamp = datetime.fromisoformat(timestamp_str).timestamp()
         except ValueError:
             continue
 
         # Check if this is a header line (contains z0=N%)
-        zone_matches = zone_pattern.findall(msg)
+        zone_matches = cast(list[tuple[str, str]], zone_pattern.findall(msg))
         if zone_matches:
-            # New sample starting - flush previous
-            if current_timestamp is not None and timestamp != current_timestamp:
-                flush_sample()
-            current_timestamp = timestamp
-            current_zones = {z: int(pct) for z, pct in zone_matches}
+            # New sample starting - flush previous.
+            if header is not None and timestamp != header[0]:
+                _append_sample(data, *header, current_temps)
+                current_temps = {}
+            header = (timestamp, {z: int(pct) for z, pct in zone_matches})
             continue
 
-        # Check if this is a device line
+        # Check if this is a device line.
         device_match = device_pattern.match(msg)
         if device_match:
             device_type, idx, temp = device_match.groups()
-            device_key = f"{device_type}{idx}"
-            current_temps[device_key] = int(temp)
+            current_temps[f"{device_type}{idx}"] = int(temp)
 
-    # Flush last sample
-    flush_sample()
+    if header is not None:
+        _append_sample(data, *header, current_temps)
 
     return data
 
 
-def align_data(data: dict[str, list]) -> dict[str, np.ndarray]:
-    """Convert lists to numpy arrays.
+def align_data(data: dict[str, list[float]]) -> dict[str, NDArray[np.float64]]:
+    """Convert lists to numpy arrays (alignment already handled in parse_logs).
+
+    Args:
+        data: Output of `parse_logs`.
 
     Returns:
-        Dict with numpy arrays (alignment already handled in parse_logs).
+        arrays: Same keys as float64 arrays, or empty when there are no samples.
+
     """
-    if not data or "timestamps" not in data or not data["timestamps"]:
+    if "timestamps" not in data or not data["timestamps"]:
         return {}
 
     return {key: np.array(values, dtype=np.float64) for key, values in data.items()}
 
 
-def load_npz(path: Path) -> dict[str, np.ndarray]:
-    """Load data from npz file."""
+def load_npz(path: Path) -> dict[str, NDArray[np.float64]]:
+    """Load data from npz file; empty when the file does not exist."""
     if not path.exists():
         return {}
-    npz = np.load(path)
-    return {k: npz[k] for k in npz.files}
+    with cast(NpzFile[np.float64], np.load(path)) as npz:
+        return {k: npz[k] for k in npz.files}
 
 
-def save_npz(data: dict[str, np.ndarray], path: Path) -> None:
-    """Save data to npz file."""
+def save_npz(data: dict[str, NDArray[np.float64]], path: Path) -> None:
+    """Save data to npz file.
+
+    Args:
+      data: Arrays to store, keyed by series name.
+      path: Destination ``.npz`` file; parent directories are created.
+
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(path, **data)
+    np.savez(
+        path,
+        allow_pickle=False,  # pragma: no mutate[truthiness] -- None and False both refuse pickles.
+        **data,
+    )
     print(f"Saved {path} ({len(data.get('timestamps', []))} samples)")
 
 
 def plot_data(
-    data: dict[str, np.ndarray], path: Path, since: float | None = None
+    data: dict[str, NDArray[np.float64]],
+    path: Path,
+    since: float | None = None,
 ) -> None:
     """Generate plot with temps and fan speeds.
 
@@ -240,15 +349,9 @@ def plot_data(
         data: Dict with numpy arrays.
         path: Output path for PNG.
         since: If provided, only show data from this timestamp onwards.
-    """
-    try:
-        import matplotlib.pyplot as plt
-        import matplotlib.dates as mdates
-    except ImportError:
-        print("matplotlib not installed, skipping plot", file=sys.stderr)
-        return
 
-    if not data or "timestamps" not in data:
+    """
+    if "timestamps" not in data:
         print("No data to plot", file=sys.stderr)
         return
 
@@ -257,86 +360,63 @@ def plot_data(
         print("No samples to plot", file=sys.stderr)
         return
 
-    # Sort all data by timestamp
+    # Sort all data by timestamp.
+    # Indexing by the sort order also makes every array timestamps-length:
+    # a shorter one raises IndexError, a longer one is truncated.
     sort_idx = np.argsort(timestamps)
-    timestamps = timestamps[sort_idx]
-    data = {k: v[sort_idx] if k != "timestamps" else v for k, v in data.items()}
-    data["timestamps"] = timestamps
+    data = {k: v[sort_idx] for k, v in data.items()}
 
-    # Convert to datetime for x-axis
-    dates = [datetime.fromtimestamp(t) for t in timestamps]
+    dates = [_wall_clock(t) for t in cast(list[float], data["timestamps"].tolist())]
 
-    # Separate zones (fan speeds) from devices (temps)
-    # Filter to arrays matching timestamps length and having any valid data
-    n = len(timestamps)
+    # Separate zones (fan speeds) from devices (temps), dropping all-NaN series.
     zones = {
         k: v
         for k, v in data.items()
-        if k.startswith("z")
-        and k[1:].isdigit()
-        and len(v) == n
-        and not np.isnan(v).all()
+        if k.startswith("z") and k[1:].isdigit() and not np.isnan(v).all()
     }
     devices = {
         k: v
         for k, v in data.items()
-        if k not in zones
-        and k != "timestamps"
-        and len(v) == n
-        and not np.isnan(v).all()
+        if k not in zones and k != "timestamps" and not np.isnan(v).all()
     }
 
     fig, ax1 = plt.subplots(figsize=(14, 7))
 
-    # Plot temps on left y-axis
+    # Plot temps on left y-axis.
     cmap = plt.get_cmap("tab10")
-    colors_temp = [cmap(i / len(devices)) for i in range(len(devices))]
-    for (name, temps), color in zip(sorted(devices.items()), colors_temp):
-        ax1.plot(
-            dates,  # pyright: ignore[reportArgumentType]
-            temps,
-            label=name,
-            color=color,
-            alpha=0.8,
-            linewidth=0.8,
-        )
+    for i, (name, temps) in enumerate(sorted(devices.items())):
+        color = cmap(i / len(devices))
+        ax1.plot(dates, temps, label=name, color=color, alpha=0.8, linewidth=0.8)
 
     ax1.set_xlabel("Time")
     ax1.set_ylabel("Temperature (C)")
     ax1.set_ylim(0, 100)
-    ax1.set_yticks(range(0, 101, 10))
-    ax1.grid(True, alpha=0.3)
+    ax1.yaxis.set_major_locator(ticker.MultipleLocator(10))
+    ax1.grid(alpha=0.3)
 
-    # Plot fan speeds on right y-axis
+    # Plot fan speeds on right y-axis.
     ax2 = ax1.twinx()
     colors_zone = ["red", "darkred", "firebrick", "indianred"]
     for i, (name, speeds) in enumerate(sorted(zones.items())):
         color = colors_zone[i % len(colors_zone)]
-        ax2.plot(
-            dates,  # pyright: ignore[reportArgumentType]
-            speeds,
-            label=name,
-            color=color,
-            linestyle="--",
-            linewidth=1,
-        )
+        ax2.plot(dates, speeds, label=name, color=color, linestyle="--", linewidth=1)
 
     ax2.set_ylabel("Fan Speed (%)")
     ax2.set_ylim(0, 100)
-    ax2.set_yticks(range(0, 101, 10))
+    ax2.yaxis.set_major_locator(ticker.MultipleLocator(10))
 
     # Set x-axis limits and ticks (only go as far back as data exists)
     if since is not None:
-        xlim_left = max(datetime.fromtimestamp(since), dates[0])
+        xlim_left = max(_wall_clock(since), dates[0])
     else:
         xlim_left = dates[0]
     xlim_right = dates[-1]
-    ax1.set_xlim(xlim_left, xlim_right)  # pyright: ignore[reportArgumentType]
+    ax1.set_xlim(xlim_left, xlim_right)
 
-    # Choose tick interval to get ~18 ticks with nice round minutes
+    # Choose tick interval to get ~18 ticks with nice round minutes.
     range_minutes = (xlim_right - xlim_left).total_seconds() / 60
     ideal_interval = range_minutes / 18
-    # Round to nearest "nice" interval
+    # Round to nearest "nice" interval.
     nice_intervals = [5, 10, 15, 30, 60, 120, 180, 360, 720, 1440]
     interval = min(nice_intervals, key=lambda x: abs(x - ideal_interval))
     if interval >= 60:
@@ -344,27 +424,30 @@ def plot_data(
     else:
         ax1.xaxis.set_major_locator(mdates.MinuteLocator(interval=interval))
     ax1.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d %H:%M"))
-    fig.autofmt_xdate()
+    # Same label treatment as `Figure.autofmt_xdate`, which the stubs omit.
+    for label in ax1.get_xticklabels():
+        label.set_horizontalalignment("right")
+        label.set_rotation(30)
 
-    # Combined legend
+    # Combined legend.
     lines1, labels1 = ax1.get_legend_handles_labels()
     lines2, labels2 = ax2.get_legend_handles_labels()
     ax1.legend(lines1 + lines2, labels1 + labels2, loc="upper left", fontsize=8)
 
-    plt.title("Fan Daemon: Temperatures and Fan Speeds")
-    plt.tight_layout()
+    # `twinx` made ax2 the current axes, which is where `plt.title` put it.
+    ax2.set_title("Fan Daemon: Temperatures and Fan Speeds")
+    fig.tight_layout()
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    plt.savefig(path, dpi=150)
-    plt.close()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
     print(f"Saved {path}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+def _add_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register flags on ``parser``."""
     parser.add_argument(
         "--since",
-        type=str,
         default=None,
         help="Scrape logs since time: relative ('2 hours', '30m') or absolute ('2026-01-04 10:30:00').",
     )
@@ -383,13 +466,13 @@ def main() -> None:
         "--output",
         type=Path,
         default=DEFAULT_NPZ,
-        help=f"Output npz path (default: {DEFAULT_NPZ}).",
+        help="Output npz path (default: %(default)s).",
     )
     parser.add_argument(
         "--png",
         type=Path,
         default=DEFAULT_PNG,
-        help=f"Output png path (default: {DEFAULT_PNG}).",
+        help="Output png path (default: %(default)s).",
     )
     parser.add_argument(
         "--no-plot",
@@ -397,54 +480,33 @@ def main() -> None:
         action="store_false",
         help="Skip plot generation (just scrape and save data).",
     )
-    args = parser.parse_args()
 
-    # Parse --since if provided (used for both scraping and plot xlim)
-    since_ts: float | None = None
-    if args.since is not None:
-        try:
-            since_ts = parse_flexible_datetime(args.since)
-        except ValueError as e:
-            parser.error(str(e))
 
-    if args.npz:
-        # Load existing npz, skip collection
-        data = load_npz(args.npz)
-        if not data:
-            print(f"Failed to load {args.npz}", file=sys.stderr)
-            sys.exit(1)
-    else:
-        # Scrape from journalctl
-        if args.all:
-            print("Scraping all history")
-            data = parse_journalctl(since=None)
-        elif since_ts is not None:
-            print(f"Scraping since {datetime.fromtimestamp(since_ts)}")
-            data = parse_journalctl(since=since_ts)
-        else:
-            # Default: since fan-daemon last started
-            start_time = get_service_start_time()
-            if start_time:
-                print(
-                    f"Scraping since service start ({datetime.fromtimestamp(start_time)})"
-                )
-                data = parse_journalctl(since=start_time)
-            else:
-                print("Could not get service start time, scraping all")
-                data = parse_journalctl(since=None)
+def _append_sample(
+    data: dict[str, list[float]],
+    timestamp: float,
+    zones: dict[str, int],
+    temps: dict[str, int],
+) -> None:
+    """Append one sample to ``data``, NaN-filling keys absent on either side."""
+    data["timestamps"].append(timestamp)
+    sample_values: dict[str, float] = {
+        f"z{zone}": speed for zone, speed in zones.items()
+    }
+    sample_values.update(temps)
+    previous = len(data["timestamps"]) - 1
+    for key in sample_values.keys() - data.keys():
+        data[key] = [math.nan] * previous
+    for key, values in data.items():
+        if key != "timestamps":
+            values.append(sample_values.get(key, math.nan))
 
-        data = align_data(data)
 
-        if not data:
-            print("No data found", file=sys.stderr)
-            sys.exit(1)
-
-        save_npz(data, args.output)
-
-    # Generate plot (since_ts sets xlim if provided)
-    if args.plot:
-        plot_data(data, args.png, since=since_ts)
+def _wall_clock(timestamp: float) -> datetime:
+    """Return local wall-clock time, naive so matplotlib plots it unshifted."""
+    return datetime.fromtimestamp(timestamp).astimezone().replace(tzinfo=None)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
+# vim: ft=python

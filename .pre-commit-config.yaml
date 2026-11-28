@@ -1,0 +1,430 @@
+
+default_install_hook_types:
+- pre-commit
+default_stages:
+- pre-commit
+fail_fast: false
+repos:
+- hooks:
+  - exclude: "(?x)^(\n  (.*/)?third_party/\n)\n"
+    id: end-of-file-fixer
+    name: end-of-file-fixer
+    stages:
+    - pre-commit
+  - exclude: "(?x)^(\n  (.*/)?third_party/\n)\n"
+    id: trailing-whitespace
+    name: trailing-whitespace
+    stages:
+    - pre-commit
+  - args:
+    - --maxkb=800
+    - --enforce-all
+    exclude: "(?x)^(\n  uv\\.lock\n  |typings/\n  |(.*/)?typings/stubs/\n  |(.*/)?\\\
+      .export/typings/\n  |(.*/)?uv\\.public\\.lock\n  |(.*/)?\\.export/uv\\.lock\n\
+      \  |\\.(claude|sagent)/sessions/\n)\n"
+    id: check-added-large-files
+    name: check-added-large-files
+    stages:
+    - pre-commit
+  - args:
+    - --assume-in-merge
+    id: check-merge-conflict
+    name: check-merge-conflict
+    stages:
+    - pre-commit
+  - entry: uv --quiet run --frozen --group pre-commit python -m codedoctor yamlcheck
+    id: check-yaml
+    language: system
+    name: check-yaml
+    stages:
+    - pre-commit
+  - id: check-toml
+    name: check-toml
+    stages:
+    - pre-commit
+  repo: https://github.com/pre-commit/pre-commit-hooks
+  rev: v6.0.0
+- hooks:
+  - args:
+    - -ignore
+    - 'SC2016:'
+    id: actionlint
+    name: actionlint
+    stages:
+    - pre-commit
+  repo: https://github.com/rhysd/actionlint
+  rev: v1.7.12
+- hooks:
+  - files: ^(pyproject\.toml|uv\.lock)$
+    id: uv-lock
+    name: uv-lock
+    stages:
+    - pre-commit
+  repo: https://github.com/astral-sh/uv-pre-commit
+  rev: 0.13.7
+- hooks:
+  - entry: uv --quiet run --frozen --group pre-commit python -m codedoctor lint
+    id: codedoctor-lint
+    language: system
+    name: codedoctor-lint
+    require_serial: true
+    stages:
+    - pre-commit
+    types_or:
+    - python
+    - jupyter
+  - args:
+    - -w
+    entry: uv --quiet run --frozen --group pre-commit codespell
+    exclude: "(?x)^(\n  typings/\n  |(.*/)?typings/stubs/\n  |(.*/)?\\.export/typings/\n\
+      \  |(.*/)?third_party/\n  |\\.(claude|sagent)/sessions/\n)\n"
+    id: codespell
+    language: system
+    name: codespell
+    stages:
+    - pre-commit
+    types_or:
+    - python
+    - markdown
+    - jupyter
+    - shell
+  repo: local
+- hooks:
+  - id: ruff-format
+    name: ruff-format-pre
+    require_serial: true
+    stages:
+    - pre-commit
+    types_or:
+    - python
+    - pyi
+    - jupyter
+  - args:
+    - --fix
+    - --extend-select
+    - COM812
+    id: ruff-check
+    name: ruff-check
+    require_serial: true
+    stages:
+    - pre-commit
+    types_or:
+    - python
+    - pyi
+    - jupyter
+  - id: ruff-format
+    name: ruff-format
+    require_serial: true
+    stages:
+    - pre-commit
+    types_or:
+    - python
+    - pyi
+    - jupyter
+  repo: https://github.com/astral-sh/ruff-pre-commit
+  rev: v0.17.4
+- hooks:
+  - alias: harvest-affected
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor codegraph-sync
+      --caches /opt/scratch/caches/codegraph
+    id: codegraph-sync
+    language: system
+    name: codegraph-sync
+    pass_filenames: false
+    require_serial: true
+    stages:
+    - pre-commit
+    types:
+    - python
+  - alias: ty-check
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor gate spool
+      ty-check
+    id: ty-check-spool
+    language: system
+    name: ty-check-spool
+    require_serial: true
+    stages:
+    - pre-commit
+    types_or:
+    - python
+    - pyi
+  - alias: superseded-at-pre-push
+    args:
+    - --dependents
+    - codedoctor.affected
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor typecheck
+      ty-check
+    id: ty-check
+    language: system
+    name: ty-check
+    pass_filenames: false
+    require_serial: true
+    stages:
+    - pre-commit
+    types_or:
+    - python
+    - pyi
+    verbose: true
+  - alias: pyrefly-check
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor gate spool
+      pyrefly-check
+    id: pyrefly-check-spool
+    language: system
+    name: pyrefly-check-spool
+    require_serial: true
+    stages:
+    - pre-commit
+    types_or:
+    - python
+    - pyi
+  - alias: superseded-at-pre-push
+    args:
+    - --dependents
+    - codedoctor.affected
+    - --fixer
+    - codedoctor.assert_isinstance
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor typecheck
+      pyrefly-check
+    id: pyrefly-check
+    language: system
+    name: pyrefly-check
+    pass_filenames: false
+    require_serial: true
+    stages:
+    - pre-commit
+    types_or:
+    - python
+    - pyi
+    verbose: true
+  - alias: basedpyright
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor gate spool
+      basedpyright
+    exclude: "(?x)^(\n  typings/\n  |(.*/)?typings/stubs/\n  |(.*/)?\\.export/typings/\n\
+      \  |(.*/)?third_party/\n)\n"
+    id: basedpyright-spool
+    language: system
+    name: basedpyright-spool
+    require_serial: true
+    stages:
+    - pre-commit
+    types_or:
+    - python
+    - pyi
+  - args:
+    - --dependents
+    - codedoctor.affected
+    - --fixer
+    - codedoctor.assert_isinstance
+    entry: env NODE_OPTIONS=--max-old-space-size=2048 uv --quiet run --frozen --group
+      pre-commit python -m codedoctor typecheck basedpyright
+    exclude: "(?x)^(\n  typings/\n  |(.*/)?typings/stubs/\n  |(.*/)?\\.export/typings/\n\
+      \  |(.*/)?third_party/\n)\n"
+    id: basedpyright
+    language: system
+    name: basedpyright
+    pass_filenames: false
+    require_serial: true
+    stages:
+    - pre-commit
+    types_or:
+    - python
+    - pyi
+    verbose: true
+  repo: local
+- hooks:
+  - additional_dependencies:
+    - '@biomejs/biome@2.6.7'
+    args:
+    - --reporter=concise
+    - --error-on-warnings
+    entry: biome check --write --files-ignore-unknown=true --no-errors-on-unmatched
+    files: \.(tsx?|[cm]ts|jsx?|[cm]js|css)$
+    id: biome-check
+    language: node
+    name: biome-check
+    require_serial: true
+    stages:
+    - pre-commit
+    types:
+    - text
+  repo: local
+- hooks:
+  - entry: uv --quiet run --frozen --group pre-commit python -m codedoctor cargo fmt
+    files: (\.rs|(^|/)Cargo\.toml)$
+    id: cargo-fmt
+    language: system
+    name: cargo-fmt
+    require_serial: true
+    stages:
+    - pre-commit
+  - entry: nice -n 19 uv --quiet run --frozen --group pre-commit python -m codedoctor
+      cargo clippy
+    files: (\.rs|(^|/)Cargo\.(toml|lock))$
+    id: cargo-clippy
+    language: system
+    name: cargo-clippy
+    require_serial: true
+    stages:
+    - pre-commit
+  repo: local
+- hooks:
+  - alias: pytest
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor gate spool
+      pytest
+    id: pytest-spool
+    language: system
+    name: pytest-spool
+    require_serial: true
+    stages:
+    - pre-commit
+    types:
+    - python
+  - alias: superseded-at-pre-push
+    args:
+    - --dependents
+    - codedoctor.affected
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor testing
+      pytest
+    id: pytest
+    language: system
+    name: pytest
+    pass_filenames: false
+    require_serial: true
+    stages:
+    - pre-commit
+    types:
+    - python
+    verbose: true
+  - alias: mutation
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor gate spool
+      mutation
+    exclude: "(?x)^(\n  typings/\n  |(.*/)?typings/stubs/\n  |(.*/)?\\.export/typings/\n\
+      \  |(.*/)?third_party/\n)\n"
+    id: mutation-spool
+    language: system
+    name: mutation-spool
+    require_serial: true
+    stages:
+    - pre-commit
+    types:
+    - python
+  - entry: uv --quiet run --frozen --group pre-commit python -m codedoctor gate run
+      mutation -- codedoctor.mutation --function-sample-rate 0.05 --max-functions-sampled
+      4 --timeout-sec 900 --explain --prefer-changed-in-pre-commit
+    exclude: "(?x)^(\n  typings/\n  |(.*/)?typings/stubs/\n  |(.*/)?\\.export/typings/\n\
+      \  |(.*/)?third_party/\n)\n"
+    id: mutation
+    language: system
+    name: mutation
+    pass_filenames: false
+    require_serial: true
+    stages:
+    - pre-commit
+    types:
+    - python
+    verbose: true
+  - alias: coverage-floor
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor gate spool
+      coverage-floor
+    id: coverage-floor-spool
+    language: system
+    name: coverage-floor-spool
+    require_serial: true
+    stages:
+    - pre-commit
+    types:
+    - python
+  - entry: uv --quiet run --frozen --group pre-commit python -m codedoctor testing
+      coverage-floor
+    id: coverage-floor
+    language: system
+    name: coverage-floor
+    pass_filenames: false
+    require_serial: true
+    stages:
+    - pre-commit
+    types:
+    - python
+    verbose: true
+  repo: local
+- hooks:
+  - always_run: true
+    entry: uv --quiet run --frozen --group pre-commit ty check
+    id: ty-check-global
+    language: system
+    name: ty-check-global
+    pass_filenames: false
+    stages:
+    - pre-push
+  - always_run: true
+    entry: env NODE_OPTIONS=--max-old-space-size=2048 uv --quiet run --frozen --group
+      pre-commit python -m codedoctor gate threaded basedpyright-global -- basedpyright
+      --threads={workers}
+    id: basedpyright-global
+    language: system
+    name: basedpyright-global
+    pass_filenames: false
+    stages:
+    - manual
+  - always_run: true
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor gate threaded
+      pyrefly-check-global -- pyrefly check --threads={workers}
+    id: pyrefly-check-global
+    language: system
+    name: pyrefly-check-global
+    pass_filenames: false
+    stages:
+    - pre-push
+  - always_run: true
+    args:
+    - --plugin
+    - codedoctor.testing.listing
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor testing
+      tier pytest-global
+    id: pytest-global
+    language: system
+    name: pytest-global
+    pass_filenames: false
+    stages:
+    - pre-push
+    verbose: true
+  - always_run: true
+    args:
+    - --plugin
+    - codedoctor.testing.listing
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor testing
+      tier pytest-slow-global
+    id: pytest-slow-global
+    language: system
+    name: pytest-slow-global
+    pass_filenames: false
+    stages:
+    - pre-push
+    verbose: true
+  - always_run: true
+    args:
+    - --plugin
+    - codedoctor.testing.listing
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor testing
+      tier pytest-ci-smoke-global
+    id: pytest-ci-smoke-global
+    language: system
+    name: pytest-ci-smoke-global
+    pass_filenames: false
+    stages:
+    - pre-push
+    verbose: true
+  - always_run: true
+    args:
+    - --plugin
+    - codedoctor.testing.listing
+    entry: uv --quiet run --frozen --group pre-commit python -m codedoctor testing
+      tier pytest-integration-global
+    id: pytest-integration-global
+    language: system
+    name: pytest-integration-global
+    pass_filenames: false
+    stages:
+    - pre-push
+    verbose: true
+  repo: local

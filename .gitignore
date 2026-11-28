@@ -4,3 +4,12 @@
 .pytest_cache/
 .ruff_cache/
 results/
+*.egg-info/
+
+# Codedoctor
+.testmondata*
+.codegraph/
+# A symlink, which the directory-only pattern above does not match.
+.codegraph
+.coverage.*
+.coverage-*
