@@ -771,25 +771,9 @@ class FanDaemon:
             )
             sys.exit(1)
 
-        # Verify all speed mappings have corresponding sensors.
-        temps = self.hardware.get_temps()
-        if temps is None:
-            log.error(
-                "Failed to read temps during startup",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
-            )
-            sys.exit(1)
-        missing = self._check_mappings(temps)
-        if missing:
-            log.error(
-                "Speed mappings reference missing sensors: %s",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
-                ", ".join(missing),
-            )
-            log.error(
-                "Available sensors: %s",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
-                ", ".join(sorted(temps.keys())),
-            )
-            sys.exit(1)
-
+        # Unreadable temps do not exit: control_loop holds fail-safe and retries
+        # each interval, so the daemon recovers on its own (e.g. once a GPU
+        # driver/library mismatch is fixed) instead of crash-looping.
         while not self.stop_requested.is_set():
             try:
                 self.control_loop()
@@ -815,6 +799,18 @@ class FanDaemon:
             self.time_in_drop_zone.clear()
             self.last_logged_speeds.clear()
             return
+
+        # A mapping for a device type no sensor reports is a config error.
+        if missing := self._check_mappings(temps):
+            log.error(
+                "Speed mappings reference missing sensors: %s",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+                ", ".join(missing),
+            )
+            log.error(
+                "Available sensors: %s",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+                ", ".join(sorted(temps.keys())),
+            )
+            sys.exit(1)
 
         zone_speeds = self._compute_zone_speeds(temps)
 

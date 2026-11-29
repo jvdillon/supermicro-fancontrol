@@ -1537,7 +1537,9 @@ class TestHeartbeat:
         hardware.temps = {"cpu": (50,)}
         daemon = FanDaemon.Config(heartbeat_seconds=30.0).setup(
             hardware,
-            FanSpeed.Config().setup(),
+            FanSpeed.Config(
+                speeds={("cpu", -1, -1): _curve((0.0, 15.0), (80.0, 100.0))},
+            ).setup(),
             clock=clock,
         )
         clock.now = 30.0
@@ -1643,14 +1645,14 @@ class TestFanDaemonRun:
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         caplog.set_level(logging.INFO, logger=_LOG)
-        # Call 1 is the startup check; calls 2 and 3 are loop iterations, with
-        # one interval between them. A real wait never returns early, so the
-        # elapsed time bounds it from below.
-        hardware.on_get_temps[3] = daemon.stop_requested.set
+        # Calls 1 and 2 are loop iterations, with one interval between them.
+        # A real wait never returns early, so the elapsed time bounds it from
+        # below.
+        hardware.on_get_temps[2] = daemon.stop_requested.set
         start = time.monotonic()
         daemon.run()
         assert time.monotonic() - start >= daemon.config.interval_seconds
-        assert hardware.get_temps_calls == 3
+        assert hardware.get_temps_calls == 2
         assert hardware.zone_speeds == {0: 50, 1: 100}
         assert hardware.fail_safe_calls == 1  # On exit.
         assert _logged(caplog)[0] == (logging.INFO, ([0, 1],))
@@ -1661,8 +1663,8 @@ class TestFanDaemonRun:
         hardware: MockHardware,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        hardware.raise_on_get_temps = {2}
-        hardware.on_get_temps[3] = daemon.stop_requested.set
+        hardware.raise_on_get_temps = {1}
+        hardware.on_get_temps[2] = daemon.stop_requested.set
         daemon.run()
         # Once for the error, once on exit.
         assert hardware.fail_safe_calls == 2
@@ -1691,17 +1693,26 @@ class TestFanDaemonRun:
         assert exc_info.value.code == 1
         assert _logged(caplog) == [(logging.ERROR, ())]
 
-    def test_run_exits_if_get_temps_fails_at_startup(
+    def test_run_recovers_when_temps_unreadable_at_startup(
         self,
         daemon: FanDaemonLike,
         hardware: MockHardware,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
+        temps = hardware.temps
         hardware.temps = None
-        with pytest.raises(SystemExit) as exc_info:
-            daemon.run()
-        assert exc_info.value.code == 1
-        assert _logged(caplog) == [(logging.ERROR, ())]
+
+        def recover() -> None:
+            hardware.temps = temps
+
+        hardware.on_get_temps[3] = recover
+        hardware.on_get_temps[4] = daemon.stop_requested.set
+        daemon.run()
+        assert hardware.get_temps_calls == 4
+        assert hardware.zone_speeds == {0: 50, 1: 100}
+        # Once per unreadable iteration, once on exit.
+        assert hardware.fail_safe_calls == 3
+        assert _logged(caplog) == [(logging.ERROR, ()), (logging.ERROR, ())]
 
     def test_run_exits_if_mapping_references_missing_sensor(
         self,
@@ -1709,7 +1720,14 @@ class TestFanDaemonRun:
         clock: FakeClock,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        hardware.temps = {"cpu": (45,), "gpu": (60,)}
+        temps: Temps = {"cpu": (45,), "gpu": (60,)}
+        hardware.temps = None
+
+        def recover() -> None:
+            hardware.temps = temps
+
+        # The check waits for the first readable temps.
+        hardware.on_get_temps[2] = recover
         fan_speed = FanSpeed.Config(
             speeds={
                 ("nonexistent", -1, -1): _curve((0.0, 15.0), (80.0, 100.0)),
@@ -1718,11 +1736,18 @@ class TestFanDaemonRun:
                 ("absent", 0, 1): _curve((0.0, 15.0), (80.0, 100.0)),
             },
         ).setup()
-        daemon = FanDaemon.Config().setup(hardware, fan_speed, clock=clock)
+        daemon = FanDaemon.Config(interval_seconds=0.05).setup(
+            hardware,
+            fan_speed,
+            clock=clock,
+        )
         with pytest.raises(SystemExit) as exc_info:
             daemon.run()
         assert exc_info.value.code == 1
+        assert hardware.get_temps_calls == 2
+        assert hardware.zone_speeds == {}
         assert _logged(caplog) == [
+            (logging.ERROR, ()),
             (logging.ERROR, ("absent, nonexistent",)),
             (logging.ERROR, ("cpu, gpu",)),
         ]
@@ -1779,8 +1804,8 @@ class TestMain:
             built.append(flags)
             return hardware
 
-        # Call 1 is the startup check; the first loop iteration sends SIGTERM.
-        hardware.on_get_temps[2] = lambda: os.kill(os.getpid(), signal.SIGTERM)
+        # The first loop iteration sends SIGTERM.
+        hardware.on_get_temps[1] = lambda: os.kill(os.getpid(), signal.SIGTERM)
         assert (
             main(
                 [
@@ -1796,7 +1821,7 @@ class TestMain:
             )
             == 0
         )
-        assert hardware.get_temps_calls == 2
+        assert hardware.get_temps_calls == 1
         assert hardware.fail_safe_calls == 1
         (flags,) = built
         assert cast(bool, flags.ipmi_temps) is True
