@@ -8,11 +8,11 @@ from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 from subprocess import CompletedProcess
 from typing import TYPE_CHECKING, Final, Protocol, cast
-from unittest.mock import call, patch
 
+import argparse
+import itertools
 import re
 import struct
-import subprocess
 import sys
 import time
 
@@ -20,8 +20,6 @@ from matplotlib import (
     dates as mdates,
     pyplot as plt,
 )
-from matplotlib.axes import Axes
-from matplotlib.figure import Figure
 
 import numpy as np
 import pytest
@@ -30,22 +28,66 @@ import pytest
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
+    from matplotlib.figure import Figure
     from numpy.typing import NDArray
 
 type Arrays = dict[str, NDArray[np.float64]]
 
 
+class _Run(Protocol):
+    def __call__(
+        self,
+        args: list[str],
+        *,
+        capture_output: bool,
+        text: bool,
+        check: bool,
+    ) -> CompletedProcess[str]: ...
+
+
+class _Plot(Protocol):
+    def __call__(
+        self,
+        data: Arrays,
+        path: Path,
+        since: float | None = None,
+    ) -> Figure | None: ...
+
+
+class _Flags(Protocol):
+    since: str | None
+    all: bool
+    npz: Path | None
+    output: Path
+    png: Path
+    plot: bool
+
+
 class _VisualizeTemps(Protocol):
     """The visualize-temps.py API these tests exercise."""
 
-    def main(self) -> int: ...
-    def parse_flexible_datetime(self, s: str) -> float: ...
-    def get_service_start_time(self) -> float | None: ...
+    def main(
+        self,
+        argv: list[str] | None = None,
+        *,
+        run: _Run = ...,
+        now: Callable[[], float] = ...,
+        plot: _Plot | None = None,
+    ) -> int: ...
+    def parse_flexible_datetime(
+        self,
+        s: str,
+        *,
+        now: Callable[[], float] = ...,
+    ) -> float: ...
+    def get_service_start_time(self, *, run: _Run = ...) -> float | None: ...
     def parse_journalctl(
         self,
         since: float | None = None,
+        *,
+        run: _Run = ...,
     ) -> dict[str, list[float]]: ...
     def parse_logs(self, log_text: str) -> dict[str, list[float]]: ...
     def align_data(self, data: dict[str, list[float]]) -> Arrays: ...
@@ -56,7 +98,13 @@ class _VisualizeTemps(Protocol):
         data: Arrays,
         path: Path,
         since: float | None = None,
-    ) -> None: ...
+    ) -> Figure | None: ...
+    def _parser(self, doc: str | None) -> argparse.ArgumentParser: ...
+    def _parse_args(
+        self,
+        parser: argparse.ArgumentParser,
+        argv: list[str] | None = None,
+    ) -> _Flags: ...
 
 
 _spec = spec_from_loader(
@@ -120,8 +168,53 @@ def _done(
     )
 
 
+class FakeRun:
+    """Stand-in for ``subprocess.run``: replies by program, records each call."""
+
+    def __init__(self, **replies: CompletedProcess[str]) -> None:
+        self.replies = replies
+        self.calls: list[list[str]] = []
+
+    def __call__(
+        self,
+        args: list[str],
+        *,
+        capture_output: bool,
+        text: bool,
+        check: bool,
+    ) -> CompletedProcess[str]:
+        assert (capture_output, text, check) == (True, True, False)
+        self.calls.append(args)
+        return self.replies[Path(args[0]).name]
+
+
+class FakePlot:
+    """Stand-in for ``plot_data``: records each call."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Arrays, Path, float | None]] = []
+
+    def __call__(
+        self,
+        data: Arrays,
+        path: Path,
+        since: float | None = None,
+    ) -> Figure | None:
+        self.calls.append((data, path, since))
+        return None
+
+
 def _log(iso: str, msg: str, unit: str = "fan-daemon") -> str:
     return f"{iso} host {unit}[123]: {msg}"
+
+
+# Two journal samples: z0=10% at _T0, z0=20% at _T0 + 10.
+_JOURNAL = (
+    _log("2024-01-04T10:08:06-08:00", "z0=10%")
+    + "\n"
+    + _log("2024-01-04T10:08:16-08:00", "z0=20%")
+    + "\n"
+)
 
 
 def _arrays(**columns: list[float]) -> Arrays:
@@ -159,8 +252,13 @@ class TestParseFlexibleDatetime:
         ],
     )
     def test_relative(self, text: str, delta: int) -> None:
-        with patch.object(time, "time", return_value=1_000_000.0):
-            assert vt.parse_flexible_datetime(text) == 1_000_000.0 - delta
+        result = vt.parse_flexible_datetime(text, now=lambda: 1_000_000.0)
+        assert result == 1_000_000.0 - delta
+
+    def test_relative_default_clock_is_wall_time(self) -> None:
+        before = time.time()
+        result = vt.parse_flexible_datetime("1h")
+        assert before - 3600 <= result <= time.time() - 3600
 
     @pytest.mark.parametrize(
         ("text", "fields"),
@@ -192,15 +290,12 @@ class TestGetServiceStartTime:
     """Tests for get_service_start_time."""
 
     def test_parses_systemd_timestamp(self) -> None:
-        done = _done("ActiveEnterTimestamp=Sun 2026-01-04 08:30:00 UTC\n")
-        with patch.object(subprocess, "run", return_value=done) as run:
-            assert vt.get_service_start_time() == _mktime((2026, 1, 4, 8, 30, 0))
-        run.assert_called_once_with(
-            _SYSTEMCTL,
-            capture_output=True,
-            text=True,
-            check=False,
+        run = FakeRun(
+            systemctl=_done("ActiveEnterTimestamp=Sun 2026-01-04 08:30:00 UTC\n"),
         )
+        result = vt.get_service_start_time(run=run)
+        assert result == _mktime((2026, 1, 4, 8, 30, 0))
+        assert run.calls == [_SYSTEMCTL]
 
     @pytest.mark.parametrize(
         "done",
@@ -213,8 +308,7 @@ class TestGetServiceStartTime:
         ],
     )
     def test_unknown_returns_none(self, done: CompletedProcess[str]) -> None:
-        with patch.object(subprocess, "run", return_value=done):
-            assert vt.get_service_start_time() is None
+        assert vt.get_service_start_time(run=FakeRun(systemctl=done)) is None
 
 
 class TestParseJournalctl:
@@ -230,29 +324,23 @@ class TestParseJournalctl:
         ],
     )
     def test_command(self, since: float | None, extra: list[str]) -> None:
-        with patch.object(subprocess, "run", return_value=_done()) as run:
-            assert vt.parse_journalctl(since=since) == {"timestamps": []}
-        run.assert_called_once_with(
-            _JOURNALCTL + extra,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        run = FakeRun(journalctl=_done())
+        assert vt.parse_journalctl(since=since, run=run) == {"timestamps": []}
+        assert run.calls == [_JOURNALCTL + extra]
 
     def test_default_since_is_all(self) -> None:
-        with patch.object(subprocess, "run", return_value=_done()) as run:
-            _ = vt.parse_journalctl()
-        assert run.call_args.args == (_JOURNALCTL,)
+        run = FakeRun(journalctl=_done())
+        _ = vt.parse_journalctl(run=run)
+        assert run.calls == [_JOURNALCTL]
 
     def test_parses_stdout(self) -> None:
         out = _log("2024-01-04T10:08:06-08:00", "z0=15%") + "\n"
-        with patch.object(subprocess, "run", return_value=_done(out)):
-            assert vt.parse_journalctl() == {"timestamps": [_T0], "z0": [15.0]}
+        result = vt.parse_journalctl(run=FakeRun(journalctl=_done(out)))
+        assert result == {"timestamps": [_T0], "z0": [15.0]}
 
     def test_failure_reports_stderr(self, capsys: pytest.CaptureFixture[str]) -> None:
         done = _done("ignored", returncode=1, stderr="No journal files")
-        with patch.object(subprocess, "run", return_value=done):
-            assert vt.parse_journalctl() == {}
+        assert vt.parse_journalctl(run=FakeRun(journalctl=done)) == {}
         assert capsys.readouterr() == ("", "journalctl failed: No journal files\n")
 
 
@@ -372,11 +460,11 @@ class TestNpz:
 
 
 def _plot(data: Arrays, path: Path, since: float | None = None) -> Figure:
-    """Run plot_data without the final close; return its figure."""
-    with patch.object(plt, "close") as close:
-        vt.plot_data(data, path, since=since)
-    close.assert_called_once()
-    return cast(Figure, close.call_args.args[0])
+    """Run plot_data; return its figure after proving pyplot released it."""
+    fig = vt.plot_data(data, path, since=since)
+    assert fig is not None
+    assert plt.get_fignums() == []
+    return fig
 
 
 class TestPlotData:
@@ -399,16 +487,12 @@ class TestPlotData:
             hdd0=[nan, nan, nan],
         )
         path = tmp_path / "a" / "b" / "temps.png"
-        with patch.object(
-            Axes,
-            "legend",
-            autospec=True,
-            side_effect=Axes.legend,
-        ) as legend:
-            fig = _plot(data, path)
+        fig = _plot(data, path)
         assert capsys.readouterr().out == f"Saved {path}\n"
         assert struct.unpack(">II", path.read_bytes()[16:24]) == (2100, 1050)
         ax1, ax2 = fig.axes
+        position = ax1.get_position()
+        assert (position.width > 0.8, position.height > 0.8) == (True, True)
         cmap = plt.get_cmap("tab10")
         dates = [_local(_T0), _local(_T0 + 300), _local(_T0 + 600)]
         ydatas = {
@@ -457,21 +541,18 @@ class TestPlotData:
         assert labels
         assert all(label.get_rotation() == 30 for label in labels)
         assert all(label.get_horizontalalignment() == "right" for label in labels)
-        assert legend.call_args == call(
-            ax1,
-            ax1.get_lines() + ax2.get_lines(),
-            [*ydatas, "z0"],
-            loc="upper left",
-            fontsize=8,
-        )
+        legend = ax1.get_legend()
+        assert legend is not None
+        texts = legend.get_texts()
+        assert [text.get_text() for text in texts] == [*ydatas, "z0"]
+        assert all(text.get_fontsize() == 8 for text in texts)
+        box, axes_box = legend.get_window_extent(), ax1.get_window_extent()
+        assert box.x0 - axes_box.x0 < axes_box.width / 10
+        assert axes_box.y1 - box.y1 < axes_box.height / 10
 
     def test_zone_colors_cycle(self, tmp_path: Path) -> None:
         zones = {f"z{i}": [float(i)] * 2 for i in range(5)}
-        with patch.object(Figure, "savefig"):
-            fig = _plot(
-                _arrays(timestamps=[_T0, _T0 + 60], **zones),
-                tmp_path / "t.png",
-            )
+        fig = _plot(_arrays(timestamps=[_T0, _T0 + 60], **zones), tmp_path / "t.png")
         assert fig.axes[0].get_lines() == []
         assert [line.get_color() for line in fig.axes[1].get_lines()] == [
             "red",
@@ -492,8 +573,7 @@ class TestPlotData:
         left: float,
     ) -> None:
         data = _arrays(timestamps=[_T0, _T0 + 600], cpu0=[30.0, 40.0])
-        with patch.object(Figure, "savefig"):
-            fig = _plot(data, tmp_path / "t.png", since=since)
+        fig = _plot(data, tmp_path / "t.png", since=since)
         assert [_num_local(x) for x in fig.axes[0].get_xlim()] == [
             _local(left),
             _local(_T0 + 600),
@@ -523,22 +603,16 @@ class TestPlotData:
         minutes: int | None,
     ) -> None:
         data = _arrays(timestamps=[_T0, _T0 + ideal_minutes * 18 * 60], cpu0=[1.0, 2.0])
-        with (
-            patch.object(Figure, "savefig"),
-            patch.object(mdates, "HourLocator", wraps=mdates.HourLocator) as hour,
-            patch.object(mdates, "MinuteLocator", wraps=mdates.MinuteLocator) as minute,
-        ):
-            fig = _plot(data, tmp_path / "t.png")
-        for locator, interval in ((hour, hours), (minute, minutes)):
-            if interval is None:
-                locator.assert_not_called()
-            else:
-                locator.assert_called_once_with(interval=interval)
-                assert type(cast(int, locator.call_args.kwargs["interval"])) is int
+        fig = _plot(data, tmp_path / "t.png")
+        locator = fig.axes[0].xaxis.get_major_locator()
         assert isinstance(
-            fig.axes[0].xaxis.get_major_locator(),
+            locator,
             mdates.MinuteLocator if hours is None else mdates.HourLocator,
         )
+        ticks = cast(list[float], fig.axes[0].get_xticks().tolist())
+        assert len(ticks) >= 2
+        step = minutes if hours is None else hours * 60
+        assert {round((b - a) * 1440) for a, b in itertools.pairwise(ticks)} == {step}
 
     @pytest.mark.parametrize(
         ("data", "message"),
@@ -554,26 +628,18 @@ class TestPlotData:
         data: Arrays,
         message: str,
     ) -> None:
-        with patch.object(plt, "subplots") as subplots:
-            vt.plot_data(data, tmp_path / "t.png")
-        subplots.assert_not_called()
+        assert vt.plot_data(data, tmp_path / "t.png") is None
+        assert plt.get_fignums() == []
+        assert list(tmp_path.iterdir()) == []
         assert capsys.readouterr() == ("", message)
 
 
 class TestMain:
     """Tests for the CLI entry point."""
 
-    @pytest.fixture
-    def logs(self) -> dict[str, list[float]]:
-        return {"timestamps": [_T0, _T0 + 10], "z0": [10.0, 20.0]}
-
-    def _run(self, *argv: str) -> int:
-        with patch.object(sys, "argv", ["visualize-temps.py", *argv]):
-            return vt.main()
-
     def test_help(self, capsys: pytest.CaptureFixture[str]) -> None:
         with pytest.raises(SystemExit) as exc:
-            _ = self._run("--help")
+            _ = vt.main(["--help"])
         assert exc.value.code == 0
         out = capsys.readouterr().out
         assert "exec uv" not in out
@@ -587,74 +653,58 @@ class TestMain:
         for name in ("npz", "png"):
             assert f"Output{name}path(default:{_CWD}/results/temps.{name})." in compact
 
-    def test_help_without_docstring(self, capsys: pytest.CaptureFixture[str]) -> None:
-        with (
-            patch.object(_module, "__doc__", None),
-            pytest.raises(SystemExit) as exc,
-        ):
-            _ = self._run("--help")
-        assert exc.value.code == 0
-        out = capsys.readouterr().out
-        assert out.startswith("usage: visualize-temps.py")
-        assert "Visualize" not in out
+    def test_help_without_docstring(self) -> None:
+        parser = vt._parser(None)
+        assert parser.description is None
+        assert "Visualize" not in parser.format_help()
 
-    def test_defaults(self, logs: dict[str, list[float]]) -> None:
+    def test_defaults(self) -> None:
+        flags = vt._parse_args(argparse.ArgumentParser(), [])
         results = _CWD / "results"
-        with (
-            patch.object(vt, "get_service_start_time", return_value=None),
-            patch.object(vt, "parse_journalctl", return_value=logs),
-            patch.object(vt, "save_npz") as save_npz,
-            patch.object(vt, "plot_data") as plot_data,
-        ):
-            assert self._run() == 0
-        save_npz.assert_called_once()
-        assert save_npz.call_args.args[1] == results / "temps.npz"
-        plot_data.assert_called_once()
-        assert plot_data.call_args.args[1] == results / "temps.png"
-        assert plot_data.call_args.kwargs == {"since": None}
+        assert (flags.since, flags.all, flags.npz) == (None, False, None)
+        assert (flags.output, flags.png, flags.plot) == (
+            results / "temps.npz",
+            results / "temps.png",
+            True,
+        )
 
     def test_all_saves_and_plots(
         self,
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
-        logs: dict[str, list[float]],
     ) -> None:
         npz, png = tmp_path / "t.npz", tmp_path / "t.png"
-        with (
-            patch.object(vt, "get_service_start_time") as start,
-            patch.object(vt, "parse_journalctl", return_value=logs) as parse,
-            patch.object(vt, "plot_data") as plot_data,
-        ):
-            assert self._run("--all", "--output", str(npz), "--png", str(png)) == 0
-        start.assert_not_called()
-        parse.assert_called_once_with(since=None)
+        run, plot = FakeRun(journalctl=_done(_JOURNAL)), FakePlot()
+        argv = ["--all", "--output", str(npz), "--png", str(png)]
+        assert vt.main(argv, run=run, plot=plot) == 0
+        assert run.calls == [_JOURNALCTL]
         expected = _arrays(timestamps=[_T0, _T0 + 10], z0=[10.0, 20.0])
         np.testing.assert_equal(vt.load_npz(npz), expected)
-        plot_data.assert_called_once()
-        data, path = cast(tuple[Arrays, Path], plot_data.call_args.args)
+        ((data, path, since),) = plot.calls
         np.testing.assert_equal(data, expected)
-        assert path == png
-        assert plot_data.call_args.kwargs == {"since": None}
+        assert (path, since) == (png, None)
         assert (
             capsys.readouterr().out
             == f"Scraping all history\nSaved {npz} (2 samples)\n"
         )
 
+    def test_default_plotter_writes_png(self, tmp_path: Path) -> None:
+        npz, png = tmp_path / "t.npz", tmp_path / "t.png"
+        run = FakeRun(journalctl=_done(_JOURNAL))
+        assert vt.main(["--all", "--output", str(npz), "--png", str(png)], run=run) == 0
+        assert png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
     def test_since(
         self,
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
-        logs: dict[str, list[float]],
     ) -> None:
         npz = tmp_path / "t.npz"
-        with (
-            patch.object(time, "time", return_value=_T0 + 7200),
-            patch.object(vt, "parse_journalctl", return_value=logs) as parse,
-            patch.object(vt, "plot_data") as plot_data,
-        ):
-            assert self._run("--since", "2h", "--output", str(npz)) == 0
-        parse.assert_called_once_with(since=_T0)
-        assert plot_data.call_args.kwargs == {"since": _T0}
+        run, plot = FakeRun(journalctl=_done(_JOURNAL)), FakePlot()
+        argv = ["--since", "2h", "--output", str(npz)]
+        assert vt.main(argv, run=run, now=lambda: _T0 + 7200, plot=plot) == 0
+        assert run.calls == [[*_JOURNALCTL, "--since", f"@{int(_T0)}"]]
+        assert [since for _, _, since in plot.calls] == [_T0]
         assert capsys.readouterr().out == (
             f"Scraping since {_local(_T0)}\nSaved {npz} (2 samples)\n"
         )
@@ -663,46 +713,42 @@ class TestMain:
         self,
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
-        logs: dict[str, list[float]],
     ) -> None:
         npz = tmp_path / "t.npz"
-        with (
-            patch.object(vt, "get_service_start_time", return_value=_T0),
-            patch.object(vt, "parse_journalctl", return_value=logs) as parse,
-            patch.object(vt, "plot_data") as plot_data,
-        ):
-            assert self._run("--no-plot", "--output", str(npz)) == 0
-        parse.assert_called_once_with(since=_T0)
-        plot_data.assert_not_called()
+        run = FakeRun(
+            systemctl=_done("ActiveEnterTimestamp=Thu 2024-01-04 18:08:06 UTC\n"),
+            journalctl=_done(_JOURNAL),
+        )
+        plot = FakePlot()
+        assert vt.main(["--no-plot", "--output", str(npz)], run=run, plot=plot) == 0
+        start = _mktime((2024, 1, 4, 18, 8, 6))
+        assert run.calls == [
+            _SYSTEMCTL,
+            [*_JOURNALCTL, "--since", f"@{int(start)}"],
+        ]
+        assert plot.calls == []
         assert capsys.readouterr().out == (
-            f"Scraping since service start ({_local(_T0)})\nSaved {npz} (2 samples)\n"
+            f"Scraping since service start ({_local(start)})\nSaved {npz} (2 samples)\n"
         )
 
     def test_no_service_start(
         self,
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
-        logs: dict[str, list[float]],
     ) -> None:
         npz = tmp_path / "t.npz"
-        with (
-            patch.object(vt, "get_service_start_time", return_value=None),
-            patch.object(vt, "parse_journalctl", return_value=logs) as parse,
-        ):
-            assert self._run("--no-plot", "--output", str(npz)) == 0
-        parse.assert_called_once_with(since=None)
+        run = FakeRun(systemctl=_done(returncode=1), journalctl=_done(_JOURNAL))
+        assert vt.main(["--no-plot", "--output", str(npz)], run=run) == 0
+        assert run.calls == [_SYSTEMCTL, _JOURNALCTL]
         assert capsys.readouterr().out == (
             f"Could not get service start time, scraping all\nSaved {npz} (2 samples)\n"
         )
 
     def test_no_data(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         npz = tmp_path / "t.npz"
-        with (
-            patch.object(vt, "parse_journalctl", return_value={}),
-            patch.object(vt, "plot_data") as plot_data,
-        ):
-            assert self._run("--all", "--output", str(npz)) == 1
-        plot_data.assert_not_called()
+        run, plot = FakeRun(journalctl=_done()), FakePlot()
+        assert vt.main(["--all", "--output", str(npz)], run=run, plot=plot) == 1
+        assert plot.calls == []
         assert not npz.exists()
         assert capsys.readouterr() == ("Scraping all history\n", "No data found\n")
 
@@ -710,17 +756,13 @@ class TestMain:
         npz, png = tmp_path / "in.npz", tmp_path / "t.png"
         data = _arrays(timestamps=[_T0], z0=[10.0])
         np.savez(npz, timestamps=data["timestamps"], z0=data["z0"])
-        with (
-            patch.object(time, "time", return_value=_T0 + 60),
-            patch.object(vt, "parse_journalctl") as parse,
-            patch.object(vt, "plot_data") as plot_data,
-        ):
-            assert self._run("--npz", str(npz), "--png", str(png), "--since", "1m") == 0
-        parse.assert_not_called()
-        loaded, path = cast(tuple[Arrays, Path], plot_data.call_args.args)
+        run, plot = FakeRun(), FakePlot()
+        argv = ["--npz", str(npz), "--png", str(png), "--since", "1m"]
+        assert vt.main(argv, run=run, now=lambda: _T0 + 60, plot=plot) == 0
+        assert run.calls == []
+        ((loaded, path, since),) = plot.calls
         np.testing.assert_equal(loaded, data)
-        assert path == png
-        assert plot_data.call_args.kwargs == {"since": _T0}
+        assert (path, since) == (png, _T0)
 
     def test_npz_missing(
         self,
@@ -728,19 +770,17 @@ class TestMain:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         npz = tmp_path / "missing.npz"
-        with patch.object(vt, "plot_data") as plot_data:
-            assert self._run("--npz", str(npz)) == 1
-        plot_data.assert_not_called()
+        plot = FakePlot()
+        assert vt.main(["--npz", str(npz)], plot=plot) == 1
+        assert plot.calls == []
         assert capsys.readouterr() == ("", f"Failed to load {npz}\n")
 
     def test_bad_since(self, capsys: pytest.CaptureFixture[str]) -> None:
-        with (
-            patch.object(vt, "parse_journalctl") as parse,
-            pytest.raises(SystemExit) as exc,
-        ):
-            _ = self._run("--since", "soon")
+        run = FakeRun()
+        with pytest.raises(SystemExit) as exc:
+            _ = vt.main(["--since", "soon"], run=run)
         assert exc.value.code == 2
-        parse.assert_not_called()
+        assert run.calls == []
         assert capsys.readouterr().err.endswith(
             "error: Expected 6 components (YYYY MM DD HH MM SS) or relative time"
             " (e.g., '2 hours'), got: soon\n",

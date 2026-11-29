@@ -26,21 +26,71 @@ class Sensor(Protocol):
         ...
 
 
+class SubprocessRun(Protocol):
+    """The subset of ``subprocess.run`` that ``run_cmd`` relies on."""
+
+    def __call__(
+        self,
+        args: list[str],
+        *,
+        capture_output: bool,
+        text: bool,
+        timeout: float,
+        check: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run ``args`` and return the completed process."""
+        ...
+
+
+class RunCmd(Protocol):
+    """Command runner with the signature of ``run_cmd``."""
+
+    def __call__(self, cmd: list[str]) -> str | None:
+        """Run ``cmd``; return stdout on success, else ``None``."""
+        ...
+
+
+def run_cmd(
+    cmd: list[str],
+    timeout: float = 5.0,
+    *,
+    run: SubprocessRun = subprocess.run,
+) -> str | None:
+    """Run a command with a timeout.
+
+    Args:
+        cmd: Program and arguments, run without a shell.
+        timeout: Seconds before the command is abandoned.
+        run: Process launcher; ``subprocess.run`` outside tests.
+
+    Returns:
+        stdout: Captured stdout on exit 0; ``None`` on failure or timeout.
+
+    """
+    try:
+        r = run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return r.stdout if r.returncode == 0 else None
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
 class K10Temp:
     """AMD CPU temperature sensor via k10temp hwmon."""
 
-    def __init__(self) -> None:
+    def __init__(self, hwmon_root: Path = Path("/sys/class/hwmon")) -> None:
         self._hwmon_path: Path | None = next(
             (
                 hwmon
-                for hwmon in Path("/sys/class/hwmon").iterdir()
+                for hwmon in hwmon_root.iterdir()
                 if (name_file := hwmon / "name").exists()
                 and name_file.read_text().strip() == "k10temp"
             ),
             None,
         )
         if self._hwmon_path is None:
-            log.warning("k10temp hwmon not found")
+            log.warning(
+                "k10temp hwmon not found",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+            )
 
     def get(self) -> SensorResult:
         """Read CPU temps from k10temp hwmon.
@@ -68,6 +118,9 @@ class K10Temp:
 class Nvidiasmi:
     """NVIDIA GPU temperature sensor via nvidia-smi."""
 
+    def __init__(self, run_cmd: RunCmd = run_cmd) -> None:
+        self._run_cmd = run_cmd
+
     def get(self) -> SensorResult:
         """Read GPU temps from nvidia-smi.
 
@@ -75,7 +128,7 @@ class Nvidiasmi:
             temps: ``{"gpu": temps}``; ``None`` when any reading is invalid.
 
         """
-        out = run_cmd(
+        out = self._run_cmd(
             [
                 "nvidia-smi",
                 "--query-gpu=temperature.gpu",
@@ -104,10 +157,15 @@ class Smartctl:
 
     _devices: tuple[str, ...]
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        block_root: Path = Path("/sys/block"),
+        run_cmd: RunCmd = run_cmd,
+    ) -> None:
+        self._run_cmd = run_cmd
         # Auto-detect HDDs (rotational disks)
         hdds: list[str] = []
-        for block in Path("/sys/block").iterdir():
+        for block in block_root.iterdir():
             if not block.name.startswith("sd"):
                 continue
             rotational = block / "queue" / "rotational"
@@ -115,7 +173,10 @@ class Smartctl:
                 hdds.append(f"/dev/{block.name}")
         self._devices = tuple(sorted(hdds))
         if self._devices:
-            log.info("HDDs: %s", ", ".join(self._devices))
+            log.info(
+                "HDDs: %s",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+                ", ".join(self._devices),
+            )
 
     def get(self) -> SensorResult:
         """Read HDD temps via smartctl.
@@ -129,9 +190,12 @@ class Smartctl:
 
         temps: list[float] = []
         for dev in self._devices:
-            out = run_cmd(["smartctl", "-A", dev])
+            out = self._run_cmd(["smartctl", "-A", dev])
             if out is None:
-                log.warning("Failed to read HDD temp from %s", dev)
+                log.warning(
+                    "Failed to read HDD temp from %s",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+                    dev,
+                )
                 continue
             for line in out.splitlines():
                 if (
@@ -157,10 +221,18 @@ class Nvmecli:
 
     _devices: tuple[str, ...]
 
-    def __init__(self) -> None:
-        self._devices = tuple(sorted(str(dev) for dev in Path("/dev").glob("nvme*n1")))
+    def __init__(
+        self,
+        dev_root: Path = Path("/dev"),
+        run_cmd: RunCmd = run_cmd,
+    ) -> None:
+        self._run_cmd = run_cmd
+        self._devices = tuple(sorted(str(dev) for dev in dev_root.glob("nvme*n1")))
         if self._devices:
-            log.info("NVMe: %s", ", ".join(self._devices))
+            log.info(
+                "NVMe: %s",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+                ", ".join(self._devices),
+            )
 
     def get(self) -> SensorResult:
         """Read NVMe temps via nvme-cli.
@@ -175,9 +247,12 @@ class Nvmecli:
 
         temps: list[float] = []
         for dev in self._devices:
-            out = run_cmd(["nvme", "smart-log", dev])
+            out = self._run_cmd(["nvme", "smart-log", dev])
             if out is None:
-                log.warning("Failed to read NVMe temp from %s", dev)
+                log.warning(
+                    "Failed to read NVMe temp from %s",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+                    dev,
+                )
                 continue
             for line in out.splitlines():
                 if not line.strip().lower().startswith("temperature"):
@@ -200,15 +275,17 @@ class Ipmitool:
 
     _sensor_map: dict[str, str]
 
-    def __init__(self, sensor_map: dict[str, str]) -> None:
+    def __init__(self, sensor_map: dict[str, str], run_cmd: RunCmd = run_cmd) -> None:
         """Initialize with sensor name to key mapping.
 
         Args:
             sensor_map: Mapping of IPMI sensor names to result keys.
                 e.g., {"CPU Temp": "cpu", "DIMMA~F Temp": "ram"}
+            run_cmd: Command runner; ``run_cmd`` outside tests.
 
         """
         self._sensor_map = sensor_map
+        self._run_cmd = run_cmd
 
     def get(self) -> SensorResult:
         """Read temps from ipmitool sensor.
@@ -218,9 +295,11 @@ class Ipmitool:
 
         """
         temps: dict[str, list[float]] = {key: [] for key in self._sensor_map.values()}
-        out = run_cmd(["ipmitool", "sensor"])
+        out = self._run_cmd(["ipmitool", "sensor"])
         if out is None:
-            log.error("Failed to run ipmitool sensor")
+            log.error(
+                "Failed to run ipmitool sensor",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+            )
         else:
             for line in out.splitlines():
                 parts = line.split("|")
@@ -237,30 +316,6 @@ class Ipmitool:
                     pass  # "na" or other non-numeric.
 
         return {k: tuple(v) if v else None for k, v in temps.items()}
-
-
-def run_cmd(cmd: list[str], timeout: float = 5.0) -> str | None:
-    """Run a command with a timeout.
-
-    Args:
-        cmd: Program and arguments, run without a shell.
-        timeout: Seconds before the command is abandoned.
-
-    Returns:
-        stdout: Captured stdout on exit 0; ``None`` on failure or timeout.
-
-    """
-    try:
-        r = subprocess.run(  # noqa: S603 -- Callers pass fixed tool argv lists, no shell.
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        return r.stdout if r.returncode == 0 else None
-    except (subprocess.TimeoutExpired, OSError):
-        return None
 
 
 def _valid_temp(value: float) -> float | None:

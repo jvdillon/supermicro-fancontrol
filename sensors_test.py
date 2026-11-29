@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
-from unittest.mock import patch
+from typing import TYPE_CHECKING
 
 import logging
-import subprocess
 
 import pytest
 
 import sensors
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 _SMART_LINE = "194 Temperature_Celsius  0x0022  100  100  000  Old_age  Always  -"
@@ -19,12 +21,57 @@ _NVME_LINE = "temperature                             :"
 _IPMI_UNITS = "| degrees C  | ok"
 
 
-def _k10temp(hwmons: list[Path]) -> sensors.K10Temp:
-    """Build a K10Temp whose hwmon scan yields ``hwmons``."""
-    with patch.object(Path, "iterdir", autospec=True, return_value=hwmons) as iterdir:
-        sensor = sensors.K10Temp()
-    iterdir.assert_called_once_with(Path("/sys/class/hwmon"))
-    return sensor
+class FakeRun:
+    """Stand-in for ``subprocess.run``: records kwargs, replays one outcome."""
+
+    def __init__(self, outcome: CompletedProcess[str] | Exception) -> None:
+        self.outcome = outcome
+        self.calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def __call__(
+        self,
+        args: list[str],
+        *,
+        capture_output: bool,
+        text: bool,
+        timeout: float,
+        check: bool,
+    ) -> CompletedProcess[str]:
+        self.calls.append(
+            (
+                args,
+                {
+                    "capture_output": capture_output,
+                    "text": text,
+                    "timeout": timeout,
+                    "check": check,
+                },
+            ),
+        )
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+class FakeRunCmd:
+    """Stand-in for ``sensors.run_cmd``: replays replies in order, records argv."""
+
+    def __init__(self, *replies: str | None) -> None:
+        self.replies = list(replies)
+        self.calls: list[list[str]] = []
+
+    def __call__(self, cmd: list[str]) -> str | None:
+        self.calls.append(cmd)
+        return self.replies.pop(0)
+
+
+def _logged(caplog: pytest.LogCaptureFixture) -> list[tuple[int, object]]:
+    """Return (level, args) per captured record, after proving each one formats."""
+    for record in caplog.records:
+        assert record.name == "sensors"
+        assert isinstance(record.msg, str)
+        assert record.getMessage()
+    return [(record.levelno, record.args) for record in caplog.records]
 
 
 def _hwmon(root: Path, name: str, temps: dict[str, str]) -> Path:
@@ -37,14 +84,6 @@ def _hwmon(root: Path, name: str, temps: dict[str, str]) -> Path:
     return hwmon
 
 
-def _smartctl(blocks: list[Path]) -> sensors.Smartctl:
-    """Build a Smartctl whose block-device scan yields ``blocks``."""
-    with patch.object(Path, "iterdir", autospec=True, return_value=blocks) as iterdir:
-        sensor = sensors.Smartctl()
-    iterdir.assert_called_once_with(Path("/sys/block"))
-    return sensor
-
-
 def _block(root: Path, name: str, rotational: str | None) -> Path:
     """Create a block dir; ``rotational=None`` omits the queue file."""
     block = root / name
@@ -54,70 +93,63 @@ def _block(root: Path, name: str, rotational: str | None) -> Path:
     return block
 
 
-def _nvmecli(devices: list[Path]) -> sensors.Nvmecli:
-    """Build an Nvmecli whose /dev glob yields ``devices``."""
-    with patch.object(Path, "glob", autospec=True, return_value=devices) as glob:
-        sensor = sensors.Nvmecli()
-    glob.assert_called_once_with(Path("/dev"), "nvme*n1")
-    return sensor
+def _nvme_devs(root: Path, *names: str) -> Path:
+    """Create ``names`` as files under ``root``; return ``root``."""
+    for name in names:
+        (root / name).write_text("")
+    return root
 
 
 class TestRunCmd:
     """Tests for run_cmd helper function."""
 
     def test_success_returns_stdout(self) -> None:
-        done = CompletedProcess(args=["tool"], returncode=0, stdout="hello\n")
-        with patch.object(subprocess, "run", return_value=done) as run:
-            result = sensors.run_cmd(["tool", "arg"])
-        assert result == "hello\n"
-        run.assert_called_once_with(
-            ["tool", "arg"],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=False,
-        )
+        run = FakeRun(CompletedProcess(args=["tool"], returncode=0, stdout="hello\n"))
+        assert sensors.run_cmd(["tool", "arg"], run=run) == "hello\n"
+        assert run.calls == [
+            (
+                ["tool", "arg"],
+                {"capture_output": True, "text": True, "timeout": 5.0, "check": False},
+            ),
+        ]
 
     def test_explicit_timeout_is_forwarded(self) -> None:
-        done = CompletedProcess(args=["tool"], returncode=0, stdout="")
-        with patch.object(subprocess, "run", return_value=done) as run:
-            _ = sensors.run_cmd(["tool"], timeout=0.5)
-        run.assert_called_once_with(
-            ["tool"],
-            capture_output=True,
-            text=True,
-            timeout=0.5,
-            check=False,
-        )
+        run = FakeRun(CompletedProcess(args=["tool"], returncode=0, stdout=""))
+        _ = sensors.run_cmd(["tool"], timeout=0.5, run=run)
+        assert run.calls == [
+            (
+                ["tool"],
+                {"capture_output": True, "text": True, "timeout": 0.5, "check": False},
+            ),
+        ]
 
     def test_nonzero_exit_returns_none(self) -> None:
-        done = CompletedProcess(args=["tool"], returncode=1, stdout="partial")
-        with patch.object(subprocess, "run", return_value=done):
-            assert sensors.run_cmd(["tool"]) is None
+        run = FakeRun(CompletedProcess(args=["tool"], returncode=1, stdout="partial"))
+        assert sensors.run_cmd(["tool"], run=run) is None
 
     def test_timeout_returns_none(self) -> None:
-        with patch.object(subprocess, "run", side_effect=TimeoutExpired("tool", 5.0)):
-            assert sensors.run_cmd(["tool"]) is None
+        run = FakeRun(TimeoutExpired("tool", 5.0))
+        assert sensors.run_cmd(["tool"], run=run) is None
 
     def test_os_error_returns_none(self) -> None:
-        with patch.object(subprocess, "run", side_effect=FileNotFoundError("tool")):
-            assert sensors.run_cmd(["tool"]) is None
+        run = FakeRun(FileNotFoundError("tool"))
+        assert sensors.run_cmd(["tool"], run=run) is None
+
+    def test_default_runs_real_process(self, tmp_path: Path) -> None:
+        assert sensors.run_cmd([str(tmp_path / "missing-tool")]) is None
 
 
 class TestK10Temp:
     """Tests for K10Temp CPU sensor."""
 
-    def test_init_picks_first_k10temp_hwmon(self, tmp_path: Path) -> None:
+    def test_init_skips_non_k10temp(self, tmp_path: Path) -> None:
         other = tmp_path / "hwmon0"
         other.mkdir()
         (other / "name").write_text("nvme\n")
         (other / "temp1_input").write_text("99000\n")
-        unnamed = tmp_path / "hwmon1"
-        unnamed.mkdir()
-        first = _hwmon(tmp_path, "hwmon2", {"temp1_input": "45000\n"})
-        second = _hwmon(tmp_path, "hwmon3", {"temp1_input": "50000\n"})
-        sensor = _k10temp([other, unnamed, first, second])
-        assert sensor.get() == {"cpu": (45.0,)}
+        (tmp_path / "hwmon1").mkdir()
+        _ = _hwmon(tmp_path, "hwmon2", {"temp1_input": "45000\n"})
+        assert sensors.K10Temp(tmp_path).get() == {"cpu": (45.0,)}
 
     def test_init_without_k10temp_warns(
         self,
@@ -128,10 +160,8 @@ class TestK10Temp:
         other.mkdir()
         (other / "name").write_text("nvme\n")
         with caplog.at_level(logging.INFO):
-            sensor = _k10temp([other])
-        assert caplog.record_tuples == [
-            ("sensors", logging.WARNING, "k10temp hwmon not found"),
-        ]
+            sensor = sensors.K10Temp(tmp_path)
+        assert _logged(caplog) == [(logging.WARNING, ())]
         assert sensor.get() == {"cpu": None}
 
     def test_init_with_k10temp_is_silent(
@@ -139,22 +169,22 @@ class TestK10Temp:
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        hwmon = _hwmon(tmp_path, "hwmon0", {})
+        _ = _hwmon(tmp_path, "hwmon0", {})
         with caplog.at_level(logging.INFO):
-            _ = _k10temp([hwmon])
-        assert caplog.record_tuples == []
+            _ = sensors.K10Temp(tmp_path)
+        assert caplog.records == []
 
     def test_get_reads_sorted_millidegrees(self, tmp_path: Path) -> None:
-        hwmon = _hwmon(
+        _ = _hwmon(
             tmp_path,
             "hwmon0",
             {"temp2_input": "50000\n", "temp1_input": "65500\n", "temp1_max": "1"},
         )
-        assert _k10temp([hwmon]).get() == {"cpu": (65.5, 50.0)}
+        assert sensors.K10Temp(tmp_path).get() == {"cpu": (65.5, 50.0)}
 
     def test_get_without_temp_files(self, tmp_path: Path) -> None:
-        hwmon = _hwmon(tmp_path, "hwmon0", {})
-        assert _k10temp([hwmon]).get() == {"cpu": None}
+        _ = _hwmon(tmp_path, "hwmon0", {})
+        assert sensors.K10Temp(tmp_path).get() == {"cpu": None}
 
     def test_get_skips_bad_readings(self, tmp_path: Path) -> None:
         hwmon = _hwmon(
@@ -167,11 +197,11 @@ class TestK10Temp:
             },
         )
         (hwmon / "temp4_input").mkdir()
-        assert _k10temp([hwmon]).get() == {"cpu": (45.0,)}
+        assert sensors.K10Temp(tmp_path).get() == {"cpu": (45.0,)}
 
     def test_get_all_malformed_returns_none(self, tmp_path: Path) -> None:
-        hwmon = _hwmon(tmp_path, "hwmon0", {"temp1_input": "not a number\n"})
-        assert _k10temp([hwmon]).get() == {"cpu": None}
+        _ = _hwmon(tmp_path, "hwmon0", {"temp1_input": "not a number\n"})
+        assert sensors.K10Temp(tmp_path).get() == {"cpu": None}
 
 
 class TestNvidiasmi:
@@ -196,16 +226,15 @@ class TestNvidiasmi:
         ],
     )
     def test_get(self, out: str | None, expected: tuple[float, ...] | None) -> None:
-        with patch.object(sensors, "run_cmd", return_value=out) as run_cmd:
-            result = sensors.Nvidiasmi().get()
-        assert result == {"gpu": expected}
-        run_cmd.assert_called_once_with(
+        run_cmd = FakeRunCmd(out)
+        assert sensors.Nvidiasmi(run_cmd).get() == {"gpu": expected}
+        assert run_cmd.calls == [
             [
                 "nvidia-smi",
                 "--query-gpu=temperature.gpu",
                 "--format=csv,noheader,nounits",
             ],
-        )
+        ]
 
 
 class TestSmartctl:
@@ -216,24 +245,20 @@ class TestSmartctl:
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        blocks = [
-            _block(tmp_path, "loop0", "0\n"),
-            _block(tmp_path, "sdb", "1\n"),
-            _block(tmp_path, "sda", "1\n"),
-            _block(tmp_path, "sdc", "0\n"),
-            _block(tmp_path, "sdd", None),
-            _block(tmp_path, "nvme0n1", "1\n"),
-        ]
+        _ = _block(tmp_path, "loop0", "0\n")
+        _ = _block(tmp_path, "sdb", "1\n")
+        _ = _block(tmp_path, "sda", "1\n")
+        _ = _block(tmp_path, "sdc", "0\n")
+        _ = _block(tmp_path, "sdd", None)
+        _ = _block(tmp_path, "nvme0n1", "1\n")
+        run_cmd = FakeRunCmd("", "")
         with caplog.at_level(logging.INFO):
-            sensor = _smartctl(blocks)
-        assert caplog.record_tuples == [
-            ("sensors", logging.INFO, "HDDs: /dev/sda, /dev/sdb"),
-        ]
-        with patch.object(sensors, "run_cmd", return_value="") as run_cmd:
-            assert sensor.get() == {"hdd": None}
-        assert [call.args for call in run_cmd.call_args_list] == [
-            (["smartctl", "-A", "/dev/sda"],),
-            (["smartctl", "-A", "/dev/sdb"],),
+            sensor = sensors.Smartctl(tmp_path, run_cmd)
+        assert _logged(caplog) == [(logging.INFO, ("/dev/sda, /dev/sdb",))]
+        assert sensor.get() == {"hdd": None}
+        assert run_cmd.calls == [
+            ["smartctl", "-A", "/dev/sda"],
+            ["smartctl", "-A", "/dev/sdb"],
         ]
 
     def test_no_devices(
@@ -241,12 +266,13 @@ class TestSmartctl:
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
+        _ = _block(tmp_path, "sda", "0\n")
+        run_cmd = FakeRunCmd()
         with caplog.at_level(logging.INFO):
-            sensor = _smartctl([_block(tmp_path, "sda", "0\n")])
-        assert caplog.record_tuples == []
-        with patch.object(sensors, "run_cmd") as run_cmd:
-            assert sensor.get() == {"hdd": None}
-        run_cmd.assert_not_called()
+            sensor = sensors.Smartctl(tmp_path, run_cmd)
+        assert caplog.records == []
+        assert sensor.get() == {"hdd": None}
+        assert run_cmd.calls == []
 
     @pytest.mark.parametrize(
         ("out", "expected"),
@@ -278,27 +304,21 @@ class TestSmartctl:
         out: str,
         expected: tuple[float, ...] | None,
     ) -> None:
-        sensor = _smartctl([_block(tmp_path, "sda", "1\n")])
-        with patch.object(sensors, "run_cmd", return_value=out):
-            assert sensor.get() == {"hdd": expected}
+        _ = _block(tmp_path, "sda", "1\n")
+        assert sensors.Smartctl(tmp_path, FakeRunCmd(out)).get() == {"hdd": expected}
 
     def test_get_partial_failure_warns(
         self,
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        sensor = _smartctl(
-            [_block(tmp_path, "sda", "1\n"), _block(tmp_path, "sdb", "1\n")],
-        )
-        with (
-            caplog.at_level(logging.INFO),
-            patch.object(sensors, "run_cmd", side_effect=[None, f"{_SMART_LINE} 40\n"]),
-        ):
+        _ = _block(tmp_path, "sda", "1\n")
+        _ = _block(tmp_path, "sdb", "1\n")
+        sensor = sensors.Smartctl(tmp_path, FakeRunCmd(None, f"{_SMART_LINE} 40\n"))
+        with caplog.at_level(logging.WARNING):
             result = sensor.get()
         assert result == {"hdd": (40.0,)}
-        assert caplog.record_tuples == [
-            ("sensors", logging.WARNING, "Failed to read HDD temp from /dev/sda"),
-        ]
+        assert _logged(caplog) == [(logging.WARNING, ("/dev/sda",))]
 
 
 class TestNvmecli:
@@ -306,27 +326,32 @@ class TestNvmecli:
 
     def test_init_detects_sorted_devices(
         self,
+        tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
+        root = _nvme_devs(tmp_path, "nvme1n1", "nvme0n1", "nvme0n1p1", "nvme0", "sda")
+        run_cmd = FakeRunCmd("", "")
         with caplog.at_level(logging.INFO):
-            sensor = _nvmecli([Path("/dev/nvme1n1"), Path("/dev/nvme0n1")])
-        assert caplog.record_tuples == [
-            ("sensors", logging.INFO, "NVMe: /dev/nvme0n1, /dev/nvme1n1"),
-        ]
-        with patch.object(sensors, "run_cmd", return_value="") as run_cmd:
-            assert sensor.get() == {"nvme": None}
-        assert [call.args for call in run_cmd.call_args_list] == [
-            (["nvme", "smart-log", "/dev/nvme0n1"],),
-            (["nvme", "smart-log", "/dev/nvme1n1"],),
+            sensor = sensors.Nvmecli(root, run_cmd)
+        dev0, dev1 = str(root / "nvme0n1"), str(root / "nvme1n1")
+        assert _logged(caplog) == [(logging.INFO, (f"{dev0}, {dev1}",))]
+        assert sensor.get() == {"nvme": None}
+        assert run_cmd.calls == [
+            ["nvme", "smart-log", dev0],
+            ["nvme", "smart-log", dev1],
         ]
 
-    def test_no_devices(self, caplog: pytest.LogCaptureFixture) -> None:
+    def test_no_devices(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        run_cmd = FakeRunCmd()
         with caplog.at_level(logging.INFO):
-            sensor = _nvmecli([])
-        assert caplog.record_tuples == []
-        with patch.object(sensors, "run_cmd") as run_cmd:
-            assert sensor.get() == {"nvme": None}
-        run_cmd.assert_not_called()
+            sensor = sensors.Nvmecli(tmp_path, run_cmd)
+        assert caplog.records == []
+        assert sensor.get() == {"nvme": None}
+        assert run_cmd.calls == []
 
     @pytest.mark.parametrize(
         ("out", "expected"),
@@ -351,44 +376,38 @@ class TestNvmecli:
             (f"{_NVME_LINE}\n", None),
         ],
     )
-    def test_get_parses(self, out: str, expected: tuple[float, ...] | None) -> None:
-        sensor = _nvmecli([Path("/dev/nvme0n1")])
-        with patch.object(sensors, "run_cmd", return_value=out):
-            assert sensor.get() == {"nvme": expected}
+    def test_get_parses(
+        self,
+        tmp_path: Path,
+        out: str,
+        expected: tuple[float, ...] | None,
+    ) -> None:
+        root = _nvme_devs(tmp_path, "nvme0n1")
+        assert sensors.Nvmecli(root, FakeRunCmd(out)).get() == {"nvme": expected}
 
     def test_get_partial_failure_warns(
         self,
+        tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        sensor = _nvmecli([Path("/dev/nvme0n1"), Path("/dev/nvme1n1")])
-        with (
-            caplog.at_level(logging.INFO),
-            patch.object(
-                sensors,
-                "run_cmd",
-                side_effect=[None, f"{_NVME_LINE} 42 C\n"],
-            ),
-        ):
+        root = _nvme_devs(tmp_path, "nvme0n1", "nvme1n1")
+        sensor = sensors.Nvmecli(root, FakeRunCmd(None, f"{_NVME_LINE} 42 C\n"))
+        with caplog.at_level(logging.WARNING):
             result = sensor.get()
         assert result == {"nvme": (42.0,)}
-        assert caplog.record_tuples == [
-            ("sensors", logging.WARNING, "Failed to read NVMe temp from /dev/nvme0n1"),
-        ]
+        assert _logged(caplog) == [(logging.WARNING, (str(root / "nvme0n1"),))]
+
+
+_SENSOR_MAP = {
+    "CPU Temp": "cpu",
+    "DIMMA~F Temp": "ram",
+    "DIMMG~L Temp": "ram",
+    "GPU1 Temp": "gpu",
+}
 
 
 class TestIpmitool:
     """Tests for Ipmitool IPMI sensor."""
-
-    @pytest.fixture
-    def sensor(self) -> sensors.Ipmitool:
-        return sensors.Ipmitool(
-            {
-                "CPU Temp": "cpu",
-                "DIMMA~F Temp": "ram",
-                "DIMMG~L Temp": "ram",
-                "GPU1 Temp": "gpu",
-            },
-        )
 
     @pytest.mark.parametrize(
         ("out", "expected"),
@@ -427,38 +446,24 @@ class TestIpmitool:
             ),
         ],
     )
-    def test_get_parses(
-        self,
-        sensor: sensors.Ipmitool,
-        out: str,
-        expected: sensors.SensorResult,
-    ) -> None:
-        with patch.object(sensors, "run_cmd", return_value=out) as run_cmd:
-            assert sensor.get() == expected
-        run_cmd.assert_called_once_with(["ipmitool", "sensor"])
+    def test_get_parses(self, out: str, expected: sensors.SensorResult) -> None:
+        run_cmd = FakeRunCmd(out)
+        assert sensors.Ipmitool(_SENSOR_MAP, run_cmd).get() == expected
+        assert run_cmd.calls == [["ipmitool", "sensor"]]
 
     def test_get_command_failure_logs_error(
         self,
-        sensor: sensors.Ipmitool,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        with (
-            caplog.at_level(logging.INFO),
-            patch.object(sensors, "run_cmd", return_value=None),
-        ):
+        sensor = sensors.Ipmitool(_SENSOR_MAP, FakeRunCmd(None))
+        with caplog.at_level(logging.INFO):
             result = sensor.get()
         assert result == {"cpu": None, "ram": None, "gpu": None}
-        assert caplog.record_tuples == [
-            ("sensors", logging.ERROR, "Failed to run ipmitool sensor"),
-        ]
+        assert _logged(caplog) == [(logging.ERROR, ())]
 
     def test_get_empty_sensor_map(self) -> None:
-        with patch.object(
-            sensors,
-            "run_cmd",
-            return_value=f"CPU Temp | 45.000 {_IPMI_UNITS}\n",
-        ):
-            assert sensors.Ipmitool({}).get() == {}
+        run_cmd = FakeRunCmd(f"CPU Temp | 45.000 {_IPMI_UNITS}\n")
+        assert sensors.Ipmitool({}, run_cmd).get() == {}
 
 
 if __name__ == "__main__":

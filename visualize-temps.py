@@ -36,16 +36,21 @@ import numpy as np
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from matplotlib import (
         dates as mdates,
+        figure,
         pyplot as plt,
         ticker,
     )
+    from matplotlib.figure import Figure
     from numpy.typing import NDArray
 else:
     from wrapt import lazy_import
 
     mdates = lazy_import("matplotlib.dates")
+    figure = lazy_import("matplotlib.figure")
     plt = lazy_import("matplotlib.pyplot")
     ticker = lazy_import("matplotlib.ticker")
 
@@ -57,25 +62,61 @@ DEFAULT_NPZ = RESULTS_DIR / "temps.npz"
 DEFAULT_PNG = RESULTS_DIR / "temps.png"
 
 
-def main() -> int:
+class Run(Protocol):
+    """The subset of ``subprocess.run`` this script relies on."""
+
+    def __call__(
+        self,
+        args: list[str],
+        *,
+        capture_output: bool,
+        text: bool,
+        check: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run ``args`` and return the completed process."""
+        ...
+
+
+class Plot(Protocol):
+    """Signature of ``plot_data``."""
+
+    def __call__(
+        self,
+        data: dict[str, NDArray[np.float64]],
+        path: Path,
+        since: float | None = None,
+    ) -> Figure | None:
+        """Render ``data`` to ``path``."""
+        ...
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    run: Run = subprocess.run,
+    now: Callable[[], float] = time.time,
+    plot: Plot | None = None,
+) -> int:
     """Scrape, save, and plot fan-daemon temperatures.
+
+    Args:
+        argv: Command-line arguments; ``sys.argv[1:]`` when omitted.
+        run: Process launcher for systemctl and journalctl.
+        now: Wall clock for relative ``--since`` values.
+        plot: Plot renderer; ``plot_data`` when omitted.
 
     Returns:
         exit_code: 0 on success, 1 when no data was found or loaded.
 
     """
-    parser = argparse.ArgumentParser(
-        description=__doc__.split("\n", 2)[2] if __doc__ else None,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    _add_arguments(parser)
-    flags = cast(Flags, parser.parse_args())
+    parser = _parser(__doc__)
+    flags = _parse_args(parser, argv)
 
     # Parse --since if provided (used for both scraping and plot xlim)
     since_ts: float | None = None
     if flags.since is not None:
         try:
-            since_ts = parse_flexible_datetime(flags.since)
+            since_ts = parse_flexible_datetime(flags.since, now=now)
         except ValueError as e:
             parser.error(str(e))
 
@@ -89,19 +130,19 @@ def main() -> int:
         # Scrape from journalctl.
         if flags.all:
             print("Scraping all history")
-            logs = parse_journalctl(since=None)
+            logs = parse_journalctl(run=run)
         elif since_ts is not None:
             print(f"Scraping since {_wall_clock(since_ts)}")
-            logs = parse_journalctl(since=since_ts)
+            logs = parse_journalctl(since=since_ts, run=run)
         else:
             # Default: since fan-daemon last started.
-            start_time = get_service_start_time()
+            start_time = get_service_start_time(run=run)
             if start_time is not None:
                 print(f"Scraping since service start ({_wall_clock(start_time)})")
-                logs = parse_journalctl(since=start_time)
+                logs = parse_journalctl(since=start_time, run=run)
             else:
                 print("Could not get service start time, scraping all")
-                logs = parse_journalctl(since=None)
+                logs = parse_journalctl(run=run)
 
         data = align_data(logs)
 
@@ -113,7 +154,7 @@ def main() -> int:
 
     # Generate plot (since_ts sets xlim if provided)
     if flags.plot:
-        plot_data(data, flags.png, since=since_ts)
+        _ = (plot or plot_data)(data, flags.png, since=since_ts)
     return 0
 
 
@@ -128,7 +169,7 @@ class Flags(Protocol):
     plot: bool
 
 
-def parse_flexible_datetime(s: str) -> float:
+def parse_flexible_datetime(s: str, *, now: Callable[[], float] = time.time) -> float:
     """Parse datetime or relative time.
 
     Supports:
@@ -137,6 +178,7 @@ def parse_flexible_datetime(s: str) -> float:
 
     Args:
         s: Absolute local time or a relative duration before now.
+        now: Wall clock that relative durations count back from.
 
     Returns:
         timestamp: Unix timestamp of the parsed time.
@@ -163,7 +205,7 @@ def parse_flexible_datetime(s: str) -> float:
             delta = value * 86_400
         else:  # Seconds.
             delta = value
-        return time.time() - delta
+        return now() - delta
 
     # Fall back to absolute datetime.
     parts = [p for p in re.split(r"\D+", s) if p]
@@ -177,14 +219,17 @@ def parse_flexible_datetime(s: str) -> float:
     return datetime(year, month, day, hour, minute, second).astimezone().timestamp()
 
 
-def get_service_start_time() -> float | None:
+def get_service_start_time(*, run: Run = subprocess.run) -> float | None:
     """Get the timestamp when fan-daemon service last started.
+
+    Args:
+        run: Process launcher for systemctl.
 
     Returns:
         timestamp: Unix timestamp of the last start, or None if unknown.
 
     """
-    result = subprocess.run(
+    result = run(
         ["/usr/bin/systemctl", "show", "fan-daemon", "--property=ActiveEnterTimestamp"],
         capture_output=True,
         text=True,
@@ -204,11 +249,16 @@ def get_service_start_time() -> float | None:
         return None
 
 
-def parse_journalctl(since: float | None = None) -> dict[str, list[float]]:
+def parse_journalctl(
+    since: float | None = None,
+    *,
+    run: Run = subprocess.run,
+) -> dict[str, list[float]]:
     """Parse journalctl output for fan-daemon logs.
 
     Args:
         since: Unix timestamp to start from, or None for all.
+        run: Process launcher for journalctl.
 
     Returns:
         data: 'timestamps' and device/zone keys mapping to per-sample values.
@@ -224,7 +274,7 @@ def parse_journalctl(since: float | None = None) -> dict[str, list[float]]:
     if since is not None and since > 0:
         cmd.extend(["--since", f"@{int(since)}"])
 
-    result = subprocess.run(  # noqa: S603 -- Fixed journalctl argv plus an int; no shell.
+    result = run(
         cmd,
         capture_output=True,
         text=True,
@@ -342,7 +392,7 @@ def plot_data(
     data: dict[str, NDArray[np.float64]],
     path: Path,
     since: float | None = None,
-) -> None:
+) -> Figure | None:
     """Generate plot with temps and fan speeds.
 
     Args:
@@ -350,15 +400,19 @@ def plot_data(
         path: Output path for PNG.
         since: If provided, only show data from this timestamp onwards.
 
+    Returns:
+        fig: The saved figure, never registered with pyplot; None when there
+            was nothing to plot.
+
     """
     if "timestamps" not in data:
         print("No data to plot", file=sys.stderr)
-        return
+        return None
 
     timestamps = data["timestamps"]
     if len(timestamps) == 0:
         print("No samples to plot", file=sys.stderr)
-        return
+        return None
 
     # Sort all data by timestamp.
     # Indexing by the sort order also makes every array timestamps-length:
@@ -380,7 +434,9 @@ def plot_data(
         if k not in zones and k != "timestamps" and not np.isnan(v).all()
     }
 
-    fig, ax1 = plt.subplots(figsize=(14, 7))
+    # A bare Figure, not pyplot's: nothing global to register or close.
+    fig = figure.Figure(figsize=(14, 7))
+    ax1 = fig.add_subplot(1, 1, 1)
 
     # Plot temps on left y-axis.
     cmap = plt.get_cmap("tab10")
@@ -434,14 +490,31 @@ def plot_data(
     lines2, labels2 = ax2.get_legend_handles_labels()
     ax1.legend(lines1 + lines2, labels1 + labels2, loc="upper left", fontsize=8)
 
-    # `twinx` made ax2 the current axes, which is where `plt.title` put it.
+    # On ax2: `twinx` made it the current axes, where `plt.title` used to land.
     ax2.set_title("Fan Daemon: Temperatures and Fan Speeds")
     fig.tight_layout()
 
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=150)
-    plt.close(fig)
     print(f"Saved {path}")
+    return fig
+
+
+def _parser(doc: str | None) -> argparse.ArgumentParser:
+    """Build the CLI parser; ``doc`` is the polyglot module docstring."""
+    return argparse.ArgumentParser(
+        description=doc.split("\n", 2)[2] if doc is not None else None,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
+
+def _parse_args(
+    parser: argparse.ArgumentParser,
+    argv: list[str] | None = None,
+) -> Flags:
+    """Register flags on ``parser`` and parse ``argv``."""
+    _add_arguments(parser)
+    return cast(Flags, parser.parse_args(argv))
 
 
 def _add_arguments(parser: argparse.ArgumentParser) -> None:
