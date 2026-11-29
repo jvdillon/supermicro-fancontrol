@@ -100,7 +100,7 @@ Override temperature mappings via command line:
 # Empty value uses default: 70:80::60 = default temp hyst, 60s time hyst
 --speeds gpu=50:20,70:50,85:100           # All GPUs, all zones
 --speeds gpu0-zone1=60:30,80:100          # GPU 0, zone 1 only
---speeds gpu=70:80:5:30                   # 5C temp hyst, 30s time hyst
+--speeds gpu=0:15,70:80:5:30              # 5C temp hyst, 30s time hyst
 --speeds hdd=                             # Disable HDD control
 ```
 

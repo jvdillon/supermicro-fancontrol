@@ -28,7 +28,7 @@ Dependencies:
 
 from __future__ import annotations
 
-from typing import Protocol, cast, final
+from typing import TYPE_CHECKING, Protocol, cast, final
 
 import argparse
 import dataclasses
@@ -41,6 +41,10 @@ import threading
 import time
 
 import sensors
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 
 log = logging.getLogger(__name__)
@@ -87,6 +91,14 @@ class Clock(Protocol):
         ...
 
 
+class RunCmd(Protocol):
+    """Command runner with the signature of ``sensors.run_cmd``."""
+
+    def __call__(self, cmd: list[str], timeout: float = 5.0) -> str | None:
+        """Run ``cmd``; return its stdout, or None on failure."""
+        ...
+
+
 @final
 class SupermicroH13:
     """Hardware implementation for Supermicro H13-series motherboards."""
@@ -126,8 +138,22 @@ class SupermicroH13:
         )
 
         def setup(self) -> SupermicroH13:
-            """Build SupermicroH13 from this config."""
-            return SupermicroH13(self)
+            """Build SupermicroH13 from this config, detecting its sensors.
+
+            Returns:
+                hardware: The board, reading K10Temp, nvidia-smi, smartctl and
+                    nvme-cli sensors, plus ipmitool when ``ipmi_temps`` is set.
+
+            """
+            sensor_list: list[sensors.Sensor] = [
+                sensors.K10Temp(),
+                sensors.Nvidiasmi(),
+                sensors.Smartctl(),
+                sensors.Nvmecli(),
+            ]
+            if self.ipmi_temps:
+                sensor_list.append(sensors.Ipmitool(self.ipmi_sensors))
+            return SupermicroH13(self, sensor_list=sensor_list)
 
         @classmethod
         def add_args(cls, argparser: argparse.ArgumentParser) -> None:
@@ -139,29 +165,23 @@ class SupermicroH13:
             )
 
         @classmethod
-        def from_args(
-            cls,
-            argparser: argparse.ArgumentParser,
-            flags: Flags,
-        ) -> SupermicroH13.Config:
+        def from_args(cls, flags: Flags) -> SupermicroH13.Config:
             """Create Config from parsed arguments."""
-            del argparser  # Unused.
             return cls(ipmi_temps=flags.ipmi_temps)
 
-    def __init__(self, config: Config, *, clock: Clock = time):
+    def __init__(
+        self,
+        config: Config,
+        *,
+        sensor_list: Sequence[sensors.Sensor],
+        clock: Clock = time,
+        run_cmd: RunCmd = sensors.run_cmd,
+    ):
         self.config = config
+        self._sensors = sensor_list
         self._clock = clock
+        self._run_cmd = run_cmd
         self._last_set_speeds: dict[int, int] = {}
-
-        # Initialize sensors (detection happens in constructors)
-        self._sensors: list[sensors.Sensor] = [
-            sensors.K10Temp(),
-            sensors.Nvidiasmi(),
-            sensors.Smartctl(),
-            sensors.Nvmecli(),
-        ]
-        if config.ipmi_temps:
-            self._sensors.append(sensors.Ipmitool(config.ipmi_sensors))
 
     def initialize(self) -> bool:
         """Initialize hardware for manual fan control. Sets BMC to full mode.
@@ -178,12 +198,12 @@ class SupermicroH13:
                 return True
             if self._clock.time() >= deadline:
                 log.error(
-                    "BMC not ready after %.0fs",
+                    "BMC not ready after %ds",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
                     self.config.ipmi_ready_timeout_seconds,
                 )
                 return False
             log.warning(
-                "BMC not ready, retrying in %.0fs...",
+                "BMC not ready, retrying in %ds...",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
                 self.config.ipmi_ready_retry_seconds,
             )
             self._clock.sleep(self.config.ipmi_ready_retry_seconds)
@@ -209,10 +229,14 @@ class SupermicroH13:
 
         # CPU and GPU are required.
         if result.get("cpu") in (None, ()):
-            log.error("Failed to read CPU temp")
+            log.error(
+                "Failed to read CPU temp",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+            )
             return None
         if result.get("gpu") in (None, ()):
-            log.error("Failed to read GPU temp")
+            log.error(
+                "Failed to read GPU temp",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+            )
             return None
 
         return result
@@ -234,8 +258,13 @@ class SupermicroH13:
         """
         if self._last_set_speeds.get(zone) == percent:
             return True
-        log.debug("IPMI set zone %d to %d%% (0x%02x)", zone, percent, percent)
-        out = sensors.run_cmd(
+        log.debug(
+            "IPMI set zone %d to %d%% (0x%02x)",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+            zone,
+            percent,
+            percent,
+        )
+        out = self._run_cmd(
             [
                 "ipmitool",
                 "raw",
@@ -248,7 +277,11 @@ class SupermicroH13:
             ],
         )
         if out is None:
-            log.error("Failed to set zone %d to %d%%", zone, percent)
+            log.error(
+                "Failed to set zone %d to %d%%",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+                zone,
+                percent,
+            )
             return False
         self._last_set_speeds[zone] = percent
         # Let BMC settle after command.
@@ -258,7 +291,7 @@ class SupermicroH13:
             actual = self._get_zone_speed(zone)
             if actual is not None and actual != percent:
                 log.warning(
-                    "Zone %d: set %d%% but BMC reports %d%%",
+                    "Zone %d: set %d%% but BMC reports %d%%",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
                     zone,
                     percent,
                     actual,
@@ -267,7 +300,7 @@ class SupermicroH13:
 
     def _get_zone_speed(self, zone: int) -> int | None:
         """Get current fan zone speed from BMC."""
-        out = sensors.run_cmd(
+        out = self._run_cmd(
             ["ipmitool", "raw", "0x30", "0x70", "0x66", "0x00", f"0x{zone:02x}"],
         )
         if out is None:
@@ -291,25 +324,27 @@ class SupermicroH13:
                 return True
             if self._clock.time() >= deadline:
                 log.error(
-                    "Failed to set fail-safe after %.0fs",
+                    "Failed to set fail-safe after %ds",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
                     self.config.ipmi_ready_timeout_seconds,
                 )
                 return False
             log.warning(
-                "Fail-safe failed, retrying in %.0fs...",
+                "Fail-safe failed, retrying in %ds...",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
                 self.config.ipmi_ready_retry_seconds,
             )
             self._clock.sleep(self.config.ipmi_ready_retry_seconds)
 
     def _set_full_mode(self) -> bool:
         """Ensure BMC is in full/manual fan mode."""
-        out = sensors.run_cmd(["ipmitool", "raw", "0x30", "0x45", "0x00"])
+        out = self._run_cmd(["ipmitool", "raw", "0x30", "0x45", "0x00"])
         if out is None or out.strip() != "01":
             if (
-                sensors.run_cmd(["ipmitool", "raw", "0x30", "0x45", "0x01", "0x01"])
+                self._run_cmd(["ipmitool", "raw", "0x30", "0x45", "0x01", "0x01"])
                 is None
             ):
-                log.error("Failed to set full fan mode")
+                log.error(
+                    "Failed to set full fan mode",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+                )
                 return False
             self._clock.sleep(self.config.ipmi_write_delay_seconds)
         return True
@@ -563,9 +598,10 @@ class FanSpeed:
         self,
         temp: float,
         mapping: tuple[MappingPoint, ...],
+        *,
+        current_time: float,
         active_threshold: float | None = None,
         time_in_drop_zone: float | None = None,
-        current_time: float | None = None,
     ) -> tuple[float, float, float | None]:
         """Piecewise constant lookup with temperature and time hysteresis.
 
@@ -575,9 +611,9 @@ class FanSpeed:
         Args:
             temp: Current temperature.
             mapping: Speed mapping points.
+            current_time: Current timestamp.
             active_threshold: Current active threshold (from previous call).
             time_in_drop_zone: Timestamp when temp first entered drop zone (or None).
-            current_time: Current timestamp (defaults to time.time()).
 
         Returns:
             speed: Fan speed percent.
@@ -585,16 +621,13 @@ class FanSpeed:
             new_time_in_drop_zone: When temp entered the drop zone, or None.
 
         """
-        if current_time is None:
-            current_time = time.time()
-
         # Find normal threshold (highest t where temp >= t)
-        normal_idx = -1
-        for i, (t, _, _, _) in enumerate(mapping):
-            if temp >= t:
-                normal_idx = i
+        normal_idx = max(
+            (i for i, point in enumerate(mapping) if temp >= point[0]),
+            default=None,
+        )
 
-        if normal_idx < 0:
+        if normal_idx is None:
             # Below all thresholds, use first speed.
             return mapping[0][1], mapping[0][0], None
 
@@ -605,13 +638,12 @@ class FanSpeed:
             return normal_speed, normal_thresh, None
 
         # Find index of active threshold.
-        active_idx = -1
-        for i, (t, _, _, _) in enumerate(mapping):
-            if t == active_threshold:
-                active_idx = i
-                break
+        active_idx = next(
+            (i for i, point in enumerate(mapping) if point[0] == active_threshold),
+            None,
+        )
 
-        if active_idx < 0 or normal_idx >= active_idx:
+        if active_idx is None or normal_idx >= active_idx:
             # Rising or same threshold, use normal (reset drop zone timer)
             return normal_speed, normal_thresh, None
 
@@ -698,14 +730,28 @@ class FanDaemon:
                 heartbeat_seconds=flags.heartbeat_seconds,
             )
 
-        def setup(self, hardware: Hardware, speed: FanSpeed) -> FanDaemon:
+        def setup(
+            self,
+            hardware: Hardware,
+            speed: FanSpeed,
+            *,
+            clock: Clock = time,
+        ) -> FanDaemon:
             """Build FanDaemon from this config."""
-            return FanDaemon(self, hardware, speed)
+            return FanDaemon(self, hardware, speed, clock=clock)
 
-    def __init__(self, config: Config, hardware: Hardware, speed: FanSpeed):
+    def __init__(
+        self,
+        config: Config,
+        hardware: Hardware,
+        speed: FanSpeed,
+        *,
+        clock: Clock = time,
+    ):
         self.config = config
         self.hardware = hardware
         self.speed = speed
+        self._clock = clock
         self.stop_requested = threading.Event()
         self.active_thresholds: dict[tuple[str, int, int], float] = {}
         self.time_in_drop_zone: dict[tuple[str, int, int], float | None] = {}
@@ -713,35 +759,44 @@ class FanDaemon:
         self.last_heartbeat = 0.0
 
     def run(self) -> None:
-        """Run the daemon loop until shutdown is requested."""
-        _ = signal.signal(signal.SIGTERM, self.shutdown)
-        _ = signal.signal(signal.SIGINT, self.shutdown)
-
-        log.info("Starting: zones=%s", list(self.hardware.get_zones()))
+        """Run the daemon loop until shutdown is requested, then go fail-safe."""
+        log.info(
+            "Starting: zones=%s",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+            list(self.hardware.get_zones()),
+        )
 
         if not self.hardware.initialize():
-            log.error("Failed to initialize hardware")
+            log.error(
+                "Failed to initialize hardware",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+            )
             sys.exit(1)
 
         # Verify all speed mappings have corresponding sensors.
         temps = self.hardware.get_temps()
         if temps is None:
-            log.error("Failed to read temps during startup")
+            log.error(
+                "Failed to read temps during startup",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+            )
             sys.exit(1)
         missing = self._check_mappings(temps)
         if missing:
             log.error(
-                "Speed mappings reference missing sensors: %s",
+                "Speed mappings reference missing sensors: %s",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
                 ", ".join(missing),
             )
-            log.error("Available sensors: %s", ", ".join(sorted(temps.keys())))
+            log.error(
+                "Available sensors: %s",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+                ", ".join(sorted(temps.keys())),
+            )
             sys.exit(1)
 
         while not self.stop_requested.is_set():
             try:
                 self.control_loop()
             except Exception:
-                log.exception("Control loop error")
+                log.exception(
+                    "Control loop error",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+                )
                 _ = self.hardware.set_fail_safe()
 
             _ = self.stop_requested.wait(self.config.interval_seconds)
@@ -752,7 +807,9 @@ class FanDaemon:
         """Run one control iteration: read temps, set zone speeds, log status."""
         temps = self.hardware.get_temps()
         if temps is None:
-            log.error("Failed to read temps, setting fail-safe")
+            log.error(
+                "Failed to read temps, setting fail-safe",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+            )
             _ = self.hardware.set_fail_safe()
             self.active_thresholds.clear()
             self.time_in_drop_zone.clear()
@@ -774,7 +831,7 @@ class FanDaemon:
         speeds_changed = current_speeds != self.last_logged_speeds
 
         # Check if heartbeat is due (0 = disabled)
-        now = time.time()
+        now = self._clock.time()
         hb = self.config.heartbeat_seconds
         heartbeat_due = hb > 0 and (now - self.last_heartbeat) >= hb
 
@@ -786,9 +843,8 @@ class FanDaemon:
             self.last_heartbeat = now
         elif heartbeat_due:
             # Append (heartbeat) to first line.
-            lines = status.split("\n", 1)
-            lines[0] += " (heartbeat)"
-            log.info("\n".join(lines))
+            head, newline, rest = status.partition("\n")
+            log.info("%s (heartbeat)%s%s", head, newline, rest)
             self.last_heartbeat = now
         else:
             log.debug(status)
@@ -798,12 +854,19 @@ class FanDaemon:
         signum: int | None = None,
         frame: object = None,
     ) -> None:
-        """Clean shutdown - set fans to fail-safe."""
+        """Request a clean exit; ``run`` sets fail-safe once its loop ends.
+
+        Args:
+            signum: The signal received, or None for a direct call.
+            frame: The interrupted stack frame; unused.
+
+        """
         del frame
-        log.info("Shutting down (signal %d)", signum or 0)
+        log.info(
+            "Shutting down (signal %d)",  # pragma: no mutate[diagnostic-text] -- Operator-facing wording.
+            signum or 0,
+        )
         self.stop_requested.set()
-        _ = self.hardware.set_fail_safe()
-        sys.exit(0)
 
     def _format_status(
         self,
@@ -813,6 +876,7 @@ class FanDaemon:
         """Format multiline status for logging."""
         lines: list[str] = []
         zones = sorted(self.hardware.get_zones())
+        now = self._clock.time()
 
         # First line: zone speeds.
         zone_parts = [f"z{z}={spd}%" for z, (spd, _, _) in sorted(zone_speeds.items())]
@@ -820,14 +884,6 @@ class FanDaemon:
 
         # Find winners for each zone (e.g., {0: "RAM0", 1: "GPU0"})
         winners: dict[int, str] = {z: trig for z, (_, trig, _) in zone_speeds.items()}
-
-        # Collect all device names for alignment.
-        all_names = [
-            f"{name}{idx}"
-            for name, values in temps.items()
-            for idx in range(len(values or ()))
-        ]
-        max_name_len = max((len(n) for n in all_names), default=10)
 
         # Partition devices: those with curves first, then informational.
         devices_with_curves: list[tuple[str, int, int]] = []
@@ -840,50 +896,43 @@ class FanDaemon:
                 else:
                     devices_without_curves.append((name, idx, temp))
 
+        devices = devices_with_curves + devices_without_curves
+        if not devices:
+            return lines[0]
+        # Align device names in one column.
+        max_name_len = max(len(f"{name}{idx}") for name, idx, _ in devices)
+
         # Format each device (curves first, then informational)
-        for name, idx, temp in devices_with_curves + devices_without_curves:
+        for name, idx, temp in devices:
             device_name = f"{name}{idx}"
             device_tag = f"{name.upper()}{idx}"
 
-            # Get zone speeds from curves, tracking if wildcard.
-            zone_results: list[
-                tuple[int, bool] | None
-            ] = []  # (speed, is_wildcard) per zone.
+            # (zone, speed, is_wildcard) for each zone with a curve.
+            zone_results: list[tuple[int, int, bool]] = []
             for zone in zones:
                 result = self.speed.get(name, idx, zone)
                 if result is not None:
                     mapping, matched_key = result
-                    is_wildcard = matched_key[2] == -1
-                    active_thresh = self.active_thresholds.get((name, idx, zone))
-                    drop_time = self.time_in_drop_zone.get((name, idx, zone))
                     spd, _, _ = self.speed.lookup(
                         temp,
                         mapping,
-                        active_thresh,
-                        drop_time,
+                        current_time=now,
+                        active_threshold=self.active_thresholds.get((name, idx, zone)),
+                        time_in_drop_zone=self.time_in_drop_zone.get((name, idx, zone)),
                     )
-                    zone_results.append((int(spd), is_wildcard))
-                else:
-                    zone_results.append(None)
+                    zone_results.append((zone, int(spd), matched_key[2] == -1))
 
-            # Build zone string - use z* if all results are from same wildcard curve.
-            if all(r is not None and r[1] for r in zone_results):
-                # All zones use wildcard curve with same speed.
-                speeds = [r[0] for r in zone_results if r is not None]
-                if len(set(speeds)) == 1:
-                    zone_str = f"z*:{speeds[0]}%"
-                else:
-                    # Per-zone hysteresis state can hold one zone above another.
-                    zone_str = "  ".join(
-                        f"z{z}:{s}%" for z, s in zip(zones, speeds, strict=True)
-                    )
+            # One wildcard curve at one speed in every zone prints as z*. Per-zone
+            # hysteresis state can still hold one zone above another.
+            speeds = {spd for _, spd, _ in zone_results}
+            if (
+                len(zone_results) == len(zones)
+                and all(wildcard for _, _, wildcard in zone_results)
+                and len(speeds) == 1
+            ):
+                zone_str = f"z*:{speeds.pop()}%"
             else:
-                # Mix of specific zones or no wildcard.
-                zone_str = "  ".join(
-                    f"z{z}:{r[0]}%"
-                    for z, r in zip(zones, zone_results, strict=True)
-                    if r is not None
-                )
+                zone_str = "  ".join(f"z{z}:{spd}%" for z, spd, _ in zone_results)
 
             # Check if this device is a winner for any zone.
             winner_zones = [z for z, w in winners.items() if w == device_tag]
@@ -920,44 +969,29 @@ class FanDaemon:
         temps: dict[str, tuple[int, ...] | None],
     ) -> dict[int, tuple[int, str, int]]:
         """Compute fan speed per zone. Returns {zone: (speed, trigger, temp)}."""
-        current_time = time.time()
+        current_time = self._clock.time()
         results: dict[int, tuple[int, str, int]] = {}
         for zone in self.hardware.get_zones():
-            # (speed, trigger_name, temp, dev_name, dev_idx, new_thresh, new_drop_time)
-            candidates: list[tuple[float, str, int, str, int, float, float | None]] = []
+            # (speed, trigger_name, temp)
+            candidates: list[tuple[float, str, int]] = []
             for name, values in temps.items():
                 for idx, temp in enumerate(values or ()):
                     if (result := self.speed.get(name, idx, zone)) is not None:
                         mapping, _ = result
                         key = (name, idx, zone)
-                        active_thresh = self.active_thresholds.get(key)
-                        drop_time = self.time_in_drop_zone.get(key)
                         spd, new_thresh, new_drop_time = self.speed.lookup(
                             temp,
                             mapping,
-                            active_thresh,
-                            drop_time,
-                            current_time,
+                            current_time=current_time,
+                            active_threshold=self.active_thresholds.get(key),
+                            time_in_drop_zone=self.time_in_drop_zone.get(key),
                         )
                         # Update hysteresis state for this device.
                         self.time_in_drop_zone[key] = new_drop_time
                         self.active_thresholds[key] = new_thresh
-                        candidates.append(
-                            (
-                                spd,
-                                f"{name.upper()}{idx}",
-                                temp,
-                                name,
-                                idx,
-                                new_thresh,
-                                new_drop_time,
-                            ),
-                        )
+                        candidates.append((spd, f"{name.upper()}{idx}", temp))
             if candidates:
-                spd, trigger, temp, _, _, _, _ = max(
-                    candidates,
-                    key=lambda x: x[0],
-                )
+                spd, trigger, temp = max(candidates, key=lambda x: x[0])
                 results[zone] = (int(spd), trigger, temp)
             else:
                 # No mappings for this zone - fail-safe to 100%.
@@ -965,52 +999,45 @@ class FanDaemon:
         return results
 
 
-def main() -> int:
-    """Run the fan daemon.
+def supermicro_h13(flags: Flags) -> Hardware:
+    """Build the Supermicro H13 hardware the flags describe."""
+    return SupermicroH13.Config.from_args(flags).setup()
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    make_hardware: Callable[[Flags], Hardware] = supermicro_h13,
+) -> int:
+    """Run the fan daemon until SIGTERM or SIGINT.
+
+    Args:
+        argv: Command-line arguments; ``sys.argv[1:]`` when None.
+        make_hardware: Builds the fan hardware from the parsed flags.
 
     Returns:
         exit_code: Process exit status; 0 after a clean daemon exit.
 
     """
-    argparser = argparse.ArgumentParser(
-        description="Fan daemon for server motherboards",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Mapping format: DEVICE[N][-zone[M]]=TEMP:SPEED[:HYST_C[:HYST_S]],...
-  HYST_C: temp hysteresis in Celsius (default: --hysteresis_celsius)
-  HYST_S: time hysteresis in seconds (default: --hysteresis_seconds)
-  Empty value uses default: 70:80::60 means default temp hyst, 60s time hyst.
-
-  Dropping requires: Temp < (threshold - HYST_C) for at least HYST_S seconds
-
-  Examples:
-    --speeds gpu=50:15,85:100            All GPUs, all zones
-    --speeds gpu-zone0=50:15,85:100      All GPUs, zone 0 only
-    --speeds gpu0-zone1=60:20,85:100     GPU #0, zone 1 only
-    --speeds gpu=50:15:3,70:50:5         Custom temp hysteresis per point
-    --speeds gpu=70:80:5:60              5C temp hyst, 60s time hyst
-    --speeds gpu=70:80::60               Default temp hyst, 60s time hyst
-    --speeds hdd=                        Disable HDD mappings
-
-  Precedence (most specific wins):
-    gpu0-zone0 > gpu0-zone > gpu-zone0 > gpu > default
-""",
-    )
+    argparser = _parser()
     _add_arguments(argparser)
-    flags = cast(Flags, argparser.parse_args())
+    flags = cast(Flags, argparser.parse_args(argv))
 
-    # Configure logging first, before any setup functions run.
+    # Configure logging first, before any setup functions run. ``force`` replaces
+    # handlers a host process (pytest, an embedding service) installed first.
     logging.basicConfig(
         level=logging.getLevelNamesMapping()[flags.log_level],
         format="%(levelname)s: %(message)s",
+        force=True,
     )
 
-    hardware = SupermicroH13.Config.from_args(argparser, flags).setup()
     speed = FanSpeed.Config.from_args(argparser, flags).setup()
     daemon = FanDaemon.Config.from_args(argparser, flags).setup(
-        hardware=hardware,
+        hardware=make_hardware(flags),
         speed=speed,
     )
+    _ = signal.signal(signal.SIGTERM, daemon.shutdown)
+    _ = signal.signal(signal.SIGINT, daemon.shutdown)
     daemon.run()
     return 0
 
@@ -1027,6 +1054,38 @@ class Flags(Protocol):
     log_level: str
 
 
+# pragma: no mutate[diagnostic-text] start -- Help text; only a person reads it.
+def _parser() -> argparse.ArgumentParser:
+    """Build the parser with the help text; ``_add_arguments`` adds the flags."""
+    return argparse.ArgumentParser(
+        description="Fan daemon for server motherboards",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Mapping format: DEVICE[N][-zone[M]]=TEMP:SPEED[:HYST_C[:HYST_S]],...
+  HYST_C: temp hysteresis in Celsius (default: --hysteresis_celsius)
+  HYST_S: time hysteresis in seconds (default: --hysteresis_seconds)
+  Empty value uses default: 70:80::60 means default temp hyst, 60s time hyst.
+
+  Dropping requires: Temp < (threshold - HYST_C) for at least HYST_S seconds
+
+  Examples:
+    --speeds gpu=50:15,85:100            All GPUs, all zones
+    --speeds gpu-zone0=50:15,85:100      All GPUs, zone 0 only
+    --speeds gpu0-zone1=60:20,85:100     GPU #0, zone 1 only
+    --speeds gpu=50:15:3,70:50:5         Custom temp hysteresis per point
+    --speeds gpu=0:15,70:80:5:60         5C temp hyst, 60s time hyst
+    --speeds gpu=0:15,70:80::60          Default temp hyst, 60s time hyst
+    --speeds hdd=                        Disable HDD mappings
+
+  Precedence (most specific wins):
+    gpu0-zone0 > gpu0-zone > gpu-zone0 > gpu > default
+""",
+    )
+
+
+# pragma: no mutate end
+
+
 def _add_arguments(parser: argparse.ArgumentParser) -> None:
     """Register flags on ``parser``."""
     FanSpeed.Config.add_args(parser)
@@ -1034,7 +1093,6 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     FanDaemon.Config.add_args(parser)
     _ = parser.add_argument(
         "--log-level",
-        type=str,
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         default="INFO",
         help="Log level.",

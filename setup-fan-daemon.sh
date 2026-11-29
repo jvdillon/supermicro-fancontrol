@@ -2,7 +2,7 @@
 # Install/uninstall fan-daemon systemd service
 #
 # Usage:
-#   ./setup-fan-daemon.sh install      # Copy daemon to /usr/local/bin (production)
+#   ./setup-fan-daemon.sh install      # Copy daemon + sensors.py to /usr/local/bin (production)
 #   ./setup-fan-daemon.sh install-dev  # Symlink daemon (development)
 #   ./setup-fan-daemon.sh uninstall
 #   ./setup-fan-daemon.sh status
@@ -23,6 +23,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVICE_NAME="fan-daemon"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 DAEMON_INSTALL_PATH="/usr/local/bin/fan-daemon.py"
+# fan-daemon.py imports sensors.py from its own directory.
+SENSORS_INSTALL_PATH="/usr/local/bin/sensors.py"
 
 usage() {
     echo "Usage: $0 {install|install-dev|uninstall|status}"
@@ -42,10 +44,14 @@ install_daemon_copy() {
     rm -f "$DAEMON_INSTALL_PATH"
     install -m755 "$SCRIPT_DIR/fan-daemon.py" "$DAEMON_INSTALL_PATH"
     echo "  Copied $DAEMON_INSTALL_PATH"
+    rm -f "$SENSORS_INSTALL_PATH"
+    install -m644 "$SCRIPT_DIR/sensors.py" "$SENSORS_INSTALL_PATH"
+    echo "  Copied $SENSORS_INSTALL_PATH"
 }
 
+# Python resolves the symlink, so sensors.py is imported from $SCRIPT_DIR.
 install_daemon_symlink() {
-    rm -f "$DAEMON_INSTALL_PATH"
+    rm -f "$DAEMON_INSTALL_PATH" "$SENSORS_INSTALL_PATH"
     ln -s "$SCRIPT_DIR/fan-daemon.py" "$DAEMON_INSTALL_PATH"
     echo "  Symlinked $DAEMON_INSTALL_PATH -> $SCRIPT_DIR/fan-daemon.py"
 }
@@ -72,7 +78,7 @@ Type=simple
 #   --hysteresis_seconds 60            60s time hysteresis (default: 30)
 #   --log-level DEBUG                  Verbose logging
 #   --speeds gpu-zone1=50:30,70:100    Custom GPU curve for zone 1
-#   --speeds gpu=70:80:5:60            With per-point hysteresis (5°C, 60s)
+#   --speeds gpu=0:15,70:80:5:60       With per-point hysteresis (5°C, 60s)
 ExecStart=/usr/bin/python3 /usr/local/bin/fan-daemon.py
 
 Restart=on-failure
@@ -148,6 +154,10 @@ do_uninstall() {
     if [ -e "$DAEMON_INSTALL_PATH" ] || [ -L "$DAEMON_INSTALL_PATH" ]; then
         rm "$DAEMON_INSTALL_PATH"
         echo "  Removed $DAEMON_INSTALL_PATH"
+    fi
+    if [ -f "$SENSORS_INSTALL_PATH" ]; then
+        rm "$SENSORS_INSTALL_PATH"
+        echo "  Removed $SENSORS_INSTALL_PATH"
     fi
 
     systemctl daemon-reload
